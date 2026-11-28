@@ -8,7 +8,7 @@
      • Автоперезапуск скрипта после хопа (queue_on_teleport)
      • GUI, анти-АФК, кнопка СТОП, скрытие по RightShift
     ------------------------------------------------------------
-     Просто вставь весь скрипт в Delta и нажми Execute,
+     Просто и легко,
      находясь в Infectious Smile.
     ============================================================
 ]]
@@ -149,7 +149,8 @@ local function fetchServers()
         if not ok or type(data) ~= "table" or type(data.data) ~= "table" then break end
         for _, s in ipairs(data.data) do
             if type(s.id) == "string" and s.id ~= JOB_ID
-            and (s.playing or 0) >= MIN_PLAYERS and not visited[s.id] then
+            and (s.playing or 0) >= MIN_PLAYERS and (s.playing or 0) < (s.maxPlayers or 0)
+            and not visited[s.id] then
                 table.insert(list, s)
             end
         end
@@ -173,7 +174,13 @@ local function hop(server)
     getgenv().GSF_HOPS = getgenv().GSF_HOPS + 1
     notify("СЕРВЕРХОП", "Иду на сервер (" .. server.playing .. " онлайн), хоп #" .. getgenv().GSF_HOPS, 5)
     if qot then
-        qot(getgenv().GSF_SOURCE) -- АВТОЗАПУСК СКРИПТА НА НОВОМ СЕРВЕРЕ
+        local source = getgenv().GSF_SOURCE
+        if type(source) == "string" then
+            local queued, queueError = pcall(qot, source)
+            if not queued then
+                warn("[GIANT FINDER] queue_on_teleport: " .. tostring(queueError))
+            end
+        end
     else
         warn("[GIANT FINDER] queue_on_teleport не найден! Включи Auto Execute в Delta")
     end
