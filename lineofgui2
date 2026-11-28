@@ -224,8 +224,8 @@
 -- v25.1: ЕДИНСТВЕННЫЙ ИСТОЧНИК ВЕРСИИ (отчёт Claude A17): раньше версия была
 -- строкой в трёх местах (константа лоадера, GUI-подзаголовок, print) — в v25.0
 -- два из них остались «v24.8», и моды видели api.version = "v24.8".
-LOB_VERSION = "v25.3"  -- мега-умная ходьба v25.0 + hardened лоадер v25.1 + нейро-first доставка команд v25.3
-LOB_KIT     = 8        -- номер кита (README/архив LineOfBots_Modding_Kit_v8.zip)
+LOB_VERSION = "v25.5"
+LOB_KIT     = 10
 print("LOB VERSION: " .. LOB_VERSION .. " LOADED (Kit " .. LOB_KIT .. ")")  -- v25.3 НЕЙРО-FIRST: никаких скриптовых команд — сообщение «иди сюда/стой» гарантированно доходит до ИИ (обход фокус-гейта), а действие решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop]; теги ИИ теперь реально управляют умной ходьбой: [DO:stop] останавливает её, [DO:goto] перезапускает цикл после остановки
 
 -- ═══ v24.1: ЕДИНАЯ ПАПКА «LineOfBots» В ПАПКЕ ИНЖЕКТОРА ════════════════════
@@ -3485,13 +3485,17 @@ local _isFollowing  = false
 local _isGoing      = false   -- ← объявлен ЗДЕСЬ, до stopFollowing
 local _followTarget = nil
 local _followThread = nil
+local movementId = 0
+local FollowManager
 
 local function stopFollowing()
+    local wasMoving = _isFollowing or _isGoing or (FollowManager and FollowManager.Active)
+    movementId = movementId + 1
     _isFollowing  = false
     _isGoing      = false
     _followTarget = nil
     if _followThread then
-        pcall(task.cancel, _followThread)
+        if _followThread ~= coroutine.running() then pcall(task.cancel, _followThread) end
         _followThread = nil
     end
     -- Останавливаем также FollowManager (UI-based follow) если активен
@@ -3499,80 +3503,23 @@ local function stopFollowing()
         FollowManager.Active = false
         FollowManager.Target = nil
     end
+    _followMgrActive = false
+    if wasMoving then
+        local hum, root = getLocalHumanoid(), getLocalRootPart()
+        if hum and root then hum:MoveTo(root.Position) end
+    end
 end
 
 -- Pathfinding-шаг к позиции
 -- followMode=true → прерываем цикл если _isFollowing стал false
 -- followMode=false → прерываем цикл если _isGoing стал false
 LOB_STATE.moveToPosition = function(targetPos, followMode)
-    local humanoid = getLocalHumanoid()
-    local root     = getLocalRootPart()
-    if not humanoid or not root then return end
-
-    local dist = (root.Position - targetPos).Magnitude
-    if dist < 4 then return end
-
-    local PathfindingService = game:GetService("PathfindingService")
-    local ok = pcall(function()
-        local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 })
-        path:ComputeAsync(root.Position, targetPos)
-        if path.Status == Enum.PathStatus.Success then
-            local rpM = RaycastParams.new()
-            rpM.FilterType = Enum.RaycastFilterType.Exclude
-            rpM.FilterDescendantsInstances = { Players.LocalPlayer.Character }
-            for _, wp in ipairs(path:GetWaypoints()) do
-                if followMode and not _isFollowing then break end
-                if not followMode and not _isGoing then break end
-                -- v25: прыжок по маршруту — только при свободном потолке
-                -- (арки/низкие своды больше не «бодаем» головой)
-                if wp.Action == Enum.PathWaypointAction.Jump then
-                    local rC = getLocalRootPart()
-                    if rC and not workspace:Raycast(rC.Position, Vector3.new(0, 6, 0), rpM) then
-                        humanoid.Jump = true
-                    end
-                end
-                humanoid:MoveTo(wp.Position)
-                -- Таймаут 2с вместо 3с + проверка флагов каждые 0.1с
-                local waited2 = 0
-                local arrived = false
-                local conn2 = humanoid.MoveToFinished:Connect(function(r) arrived = r end)
-                while not arrived and waited2 < 2 do
-                    if followMode and not _isFollowing then break end
-                    if not followMode and not _isGoing then break end
-                    task.wait(0.1); waited2 = waited2 + 0.1
-                end
-                pcall(function() conn2:Disconnect() end)
-                if not arrived then
-                    -- v25 FIX: раньше здесь был break — бот ЗАМИРАЛ на середине
-                    -- маршрута (особенно на ступеньках, где MoveTo дольше обычного).
-                    -- Один потолок-безопасный прыжок + ещё 1.5с: типичное
-                    -- «зацепился за ступеньку» — и идём дальше по маршруту.
-                    local rJ = getLocalRootPart()
-                    if rJ and not workspace:Raycast(rJ.Position, Vector3.new(0, 6, 0), rpM) then
-                        pcall(function() humanoid.Jump = true end)
-                    end
-                    pcall(function() humanoid:MoveTo(wp.Position) end)
-                    local waited3 = 0
-                    while not arrived and waited3 < 1.5 do
-                        if followMode and not _isFollowing then break end
-                        if not followMode and not _isGoing then break end
-                        task.wait(0.1); waited3 = waited3 + 0.1
-                    end
-                    pcall(function() conn2:Disconnect() end)
-                    if not arrived then break end
-                end
-            end
-        else
-            humanoid:MoveTo(targetPos)
-            humanoid.MoveToFinished:Wait(2)
-        end
-    end)
-    if not ok then
-        pcall(function()
-            humanoid:MoveTo(targetPos)
-            humanoid.MoveToFinished:Wait(3)
-        end)
+    local id = movementId
+    local function ownsMovement()
+        return movementId == id and ((followMode and _isFollowing) or (not followMode and _isGoing))
     end
+    local getPos = type(targetPos) == "function" and targetPos or function() return targetPos end
+    return lobSmartApproach(getPos, nil, followMode and 5 or 4, 12, ownsMovement)
 end
 
 -- [DO:goto] — подойти ОДИН РАЗ к игроку и остановиться
@@ -3589,18 +3536,18 @@ LOB_STATE.gotoPlayer = function(targetPlayer)
     stopFollowing()
     -- Ставим флаг ПОСЛЕ stopFollowing (stopFollowing сбрасывает _isGoing в false)
     _isGoing = true
+    local id = movementId
 
     task.spawn(function()
-        local char = targetPlayer.Character
-        local targetRoot = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
-        if not targetRoot then
-            _isGoing = false
-            return
+        if movementId ~= id then return end
+        local function targetPosition()
+            local char = targetPlayer.Character
+            local targetRoot = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
+            return targetRoot and targetRoot.Position
         end
-        -- Берём живую позицию прямо перед движением (не устаревшую)
-        local targetPos = targetRoot.Position
-        LOB_STATE.moveToPosition(targetPos, false)
-        _isGoing = false
+        local ok, err = pcall(LOB_STATE.moveToPosition, targetPosition, false)
+        if movementId == id then _isGoing = false end
+        if not ok then warn("[LOB] goto: " .. tostring(err)) end
     end)
 end
 
@@ -3634,7 +3581,12 @@ LOB_STATE.startFollowingPlayer = function(targetPlayer)
                 -- Не идём если уже рядом (меньше 5 студ)
                 local myRoot2 = getLocalRootPart()
                 if myRoot2 and (myRoot2.Position - targetRoot.Position).Magnitude > 5 then
-                    LOB_STATE.moveToPosition(targetRoot.Position, true)
+                    local ok, err = pcall(LOB_STATE.moveToPosition, function()
+                        local liveChar = _followTarget and _followTarget.Character
+                        local liveRoot = liveChar and (liveChar:FindFirstChild("HumanoidRootPart") or liveChar:FindFirstChild("Torso"))
+                        return liveRoot and liveRoot.Position
+                    end, true)
+                    if not ok then warn("[LOB] follow: " .. tostring(err)) end
                 end
             else
                 -- нет персонажа (респавн) — ждём, но не вечно
@@ -3794,10 +3746,17 @@ local ACTION_HANDLERS = {
     -- v25.3: если тумблер включён, а цикл не запущен (после [DO:stop]) — запускаем
     -- сами, чтобы [DO:goto] дал ПОЛНЫЙ умный визит, а не голый мгновенный ход.
     goto     = function(p)
-        if p and ClientSettings.SmartWalk and _smartWalk
+        if not ClientSettings.ActionsEnabled or not p then return end
+        if ClientSettings.Enabled and ClientSettings.SmartWalk and _smartWalk
             and lobSmartSetTarget and not lobIsDangerTarget(p) then
             if not _smartWalk.active and lobSmartWalkStart then pcall(lobSmartWalkStart) end
-            if _smartWalk.active then lobSmartSetTarget(p, os.clock()) end
+            if _smartWalk.active then
+                stopFollowing()
+                _smartWalk.avoid[p.UserId] = nil
+                _smartWalk.reachFail[p.UserId] = nil
+                lobSmartSetTarget(p, os.clock())
+                return
+            end
         end
         LOB_STATE.gotoPlayer(p)
     end,
@@ -8080,246 +8039,148 @@ end
 
 -- Динамический подход к ЖИВОЙ позиции: пересчёт пути на ходу, анти-стак, таймаут.
 -- getPos() возвращает актуальную точку (с предсказанием движения на стороне вызова).
-function lobSmartApproach(getPos, cancelFn, stopDist, maxSec)
-    local PathfindingService = game:GetService("PathfindingService")
+function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
+    local pathfinding = game:GetService("PathfindingService")
     local stopD = stopDist or _SW.STOP_DIST
-    local maxT = maxSec or _SW.APPROACH_MAX
-    pcall(function() LOB_STATE.stopCurrentEmote() end)
-    local t0 = os.clock()
-    local lastPos, stuckTicks = nil, 0
-    local jitter = nil  -- боковое смещение цели после упора в стену (пробуем другой маршрут)
-    -- v25: ЛЕСТНИЧНАЯ ПОХОДКА. Лестницу/пандус проходим плотно по точкам пути,
-    -- без срезания углов и без прыжковых «боданий»; скорость чуть ниже —
-    -- закруглённые ступени больше не «стопорят» бота.
-    local stair = false
-    local slowWS = nil
-    local function unslow(res)
-        if slowWS then
-            local c = Players.LocalPlayer.Character
-            local h = c and c:FindFirstChildOfClass("Humanoid")
-            if h then pcall(function() h.WalkSpeed = slowWS end) end
-            slowWS = nil
+    local deadline = os.clock() + (maxSec or _SW.APPROACH_MAX)
+    local gw = _smartWalk
+    local char = Players.LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then return "fail" end
+
+    local function movementTaken()
+        return _isGoing or _isFollowing or _followMgrActive or _isJumping or _isSpinning
+    end
+    local moved = false
+    local originalSpeed, stairSpeed
+    local function restoreSpeed()
+        if stairSpeed and hum.WalkSpeed == stairSpeed then hum.WalkSpeed = originalSpeed end
+        originalSpeed, stairSpeed = nil, nil
+    end
+    if not ownsMovement then gw.approachRestore = restoreSpeed end
+
+    local function finish(status)
+        restoreSpeed()
+        if gw.approachRestore == restoreSpeed then gw.approachRestore = nil end
+        local canStop = (ownsMovement and ownsMovement()) or (not ownsMovement and not movementTaken())
+        if moved and canStop and Players.LocalPlayer.Character == char and root.Parent then
+            hum:MoveTo(root.Position)
         end
-        return res
+        return status
     end
-    -- v24.7 FIX («иди сюда» игнорится в пути): пока бот идёт по своему маршруту,
-    -- идёт ВЕСЬ подход — командное движение ([DO:goto]/[DO:follow]/UI-follow),
-    -- стартовавшее посреди подхода, билось с нашим MoveTo (0.1с цикл перебивал
-    -- путь goto) и бот «доигрывал» свой маршрут, игнорируя команду. Теперь
-    -- любой командный захват движения немедленно отменяет текущий подход.
-    local function cancelled()
-        if cancelFn and cancelFn() then return true end
-        return _isGoing or _isFollowing or _followMgrActive
+    local checkThreatAt = 0
+    local function interrupted()
+        if Players.LocalPlayer.Character ~= char or not root.Parent or hum.Health <= 0 then return "fail" end
+        if (ownsMovement and not ownsMovement()) or (not ownsMovement and movementTaken())
+            or (cancelFn and cancelFn()) then return "cancelled" end
+        if os.clock() >= deadline then return "timeout" end
+        if not ownsMovement and gw.active and not gw.fleeing and os.clock() >= checkThreatAt then
+            checkThreatAt = os.clock() + 0.5
+            local threat, distance = lobSmartThreatScan()
+            if threat and distance and distance <= _SW.FLEE_RADIUS then
+                local ok, see = pcall(lobSmartCanSee, threat)
+                if ok and see then return "cancelled" end
+            end
+        end
+        return nil
     end
-    -- v25: ПАНИКА-В-ПУТИ. Подход блокирует главный цикл до 10с — враг успевал
-    -- подойти вплотную, пока бот «доигрывал» маршрут к собеседнику. Сканируем
-    -- врага прямо отсюда (кэш 0.5с) и отдаём управление главному циклу: он
-    -- возьмёт панику на ближайшем тике.
-    local tchkAt = 0
-    local function threatAbort()
-        if not _smartWalk.active then return false end
-        if _smartWalk.fleeing then return false end  -- v25: само бегство не прерываем
-        if (os.clock() - tchkAt) < 0.5 then return false end
-        tchkAt = os.clock()
-        local th, td = lobSmartThreatScan()
-        if not th then return false end
-        local see = false
-        pcall(function() see = lobSmartCanSee(th) end)
-        if not see then return false end
-        if not td or td > _SW.FLEE_RADIUS then return false end
-        return true
+    local function reachedGoal(goal)
+        local delta = root.Position - goal
+        return math.abs(delta.Y) <= 3 and delta.Magnitude <= stopD
     end
+
+    pcall(LOB_STATE.stopCurrentEmote)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { char }
+    rp.RespectCanCollide = true
+    local floor = workspace:Raycast(root.Position, Vector3.new(0, -7, 0), rp)
+    local feetOffset = floor and math.clamp(root.Position.Y - floor.Position.Y, 1, 5) or 3
+    local function waypointReached(position)
+        local delta = root.Position - position
+        return math.abs(delta.Y - feetOffset) <= 2.2
+            and Vector3.new(delta.X, 0, delta.Z).Magnitude <= 1.5
+    end
+
+    local failures = 0
     while true do
-        if cancelled() then return unslow("cancelled") end
-        if threatAbort() then return unslow("cancelled") end
-        if (os.clock() - t0) > maxT then return unslow("timeout") end
-        local ch = Players.LocalPlayer.Character
-        local root = ch and ch:FindFirstChild("HumanoidRootPart")
-        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-        if not root or not hum or hum.Health <= 0 then return unslow("fail") end
-        local pos = root.Position
-        local targetPos = getPos()
-        if not targetPos then return unslow("cancelled") end
-        if (pos - targetPos).Magnitude <= stopD then return unslow("arrived") end
+        local reason = interrupted()
+        if reason then return finish(reason) end
+        local goal = getPos()
+        if not goal then return finish("cancelled") end
+        if reachedGoal(goal) then return finish("arrived") end
 
-        local pathGoal = targetPos
-        if jitter then pathGoal = targetPos + jitter end
-        local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6 })
-        local ok = pcall(function() path:ComputeAsync(pos, pathGoal) end)
-        if not ok or path.Status ~= Enum.PathStatus.Success then return unslow("nopath") end
-        jitter = nil
-
-        local wps = path:GetWaypoints()
-
-        -- v25: ДЕТЕКЦИЯ ЛЕСТНИЦЫ по точкам пути — соседние точки ПОДНИМАЮТСЯ
-        -- (подъём > STAIR_RISE при малом шаге по горизонтали). Лестница/пандус →
-        -- пересчитываем путь ПЛОТНЫМИ точками и включаем лестничную походку.
-        stair = false
-        do
-            local riseRun, anyRise = 0, false
-            for si = 2, #wps do
-                local dv = wps[si].Position.Y - wps[si - 1].Position.Y
-                local dh = Vector3.new(wps[si].Position.X - wps[si - 1].Position.X, 0,
-                    wps[si].Position.Z - wps[si - 1].Position.Z).Magnitude
-                if dv > _SW.STAIR_RISE and dh < 9 then
-                    riseRun = riseRun + 1
-                    anyRise = true
-                    if riseRun >= 2 then stair = true break end
-                else
-                    riseRun = 0
-                end
-            end
-            if (not stair) and anyRise and (#wps >= 2)
-                and (wps[#wps].Position.Y - wps[1].Position.Y) >= 5 then stair = true end
-        end
-        if stair then
-            local path2 = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = _SW.STAIR_WP })
-            local ok2 = pcall(function() path2:ComputeAsync(pos, pathGoal) end)
-            if ok2 and path2.Status == Enum.PathStatus.Success then
-                path = path2
-                wps = path2:GetWaypoints()
-            end
-            if not slowWS then
-                slowWS = hum.WalkSpeed
-                pcall(function() hum.WalkSpeed = math.max(8, slowWS * _SW.STAIR_SLOW) end)
-            end
-        elseif slowWS then
-            unslow(nil)  -- сошли с лестницы — обычная скорость
-        end
-
-        local iterStart = os.clock()
-        local goal0 = targetPos
-        local rpLOS = RaycastParams.new()
-        rpLOS.FilterType = Enum.RaycastFilterType.Exclude
-        local lc = Players.LocalPlayer.Character
-        rpLOS.FilterDescendantsInstances = lc and { lc } or {}
-
-        local idx = 2
-        while idx <= #wps do
-            if cancelled() then return unslow("cancelled") end
-            -- если цель ушла далеко от исходной точки пути — пересчитываем сразу
-            local moved = 0
-            local gp = getPos()
-            if gp then moved = (gp - goal0).Magnitude end
-            local cap = (moved > _SW.REPATH_MOVE) and 0.5 or 2.5
-            if (os.clock() - iterStart) > cap then break end
-
-            local c0 = Players.LocalPlayer.Character
-            local r0 = c0 and c0:FindFirstChild("HumanoidRootPart")
-            if not r0 then return unslow("fail") end
-            -- ШОРТКАТ: если дальше по маршруту видно по прямой — срезаем углы
-            -- v23: кап на глубину проверки (SHORTCUT_CAP точек вперёд) — на длинных
-            -- маршрутах полный скан давал до ~48 лишних рейкастов на каждую точку
-            -- v25: НА ЛЕСТНИЦЕ среза НЕТ — прямая «насквозь» кладёт бота в ступеньку
-            if not stair then
-                local eye = r0.Position + Vector3.new(0, 2, 0)
-                for j = math.min(#wps, idx + _SW.SHORTCUT_CAP), idx + 1, -1 do
-                    local dir = wps[j].Position - eye
-                    if dir.Magnitude > 3 and not workspace:Raycast(eye, dir, rpLOS) then idx = j break end
-                end
-            end
-
-            local wp = wps[idx]
-            local c1 = Players.LocalPlayer.Character
-            local r1 = c1 and c1:FindFirstChild("HumanoidRootPart")
-            local h1 = c1 and c1:FindFirstChildOfClass("Humanoid")
-            if not r1 or not h1 or h1.Health <= 0 then return unslow("fail") end
-            if wp.Action == Enum.PathWaypointAction.Jump then pcall(function() h1.Jump = true end) end
-            pcall(function() h1:MoveTo(wp.Position) end)
-            local wt, wstuck, wlast = 0, 0, r1.Position
-            local wjumps = 0  -- v23: счётчик прыжков на этой точке (анти-«битьё головой в потолок»)
-            local blocked = 0
-            local abortPath = false
-            while wt < (stair and _SW.STAIR_PATIENCE or 2.0) do
-                if cancelled() then return unslow("cancelled") end
-                if threatAbort() then return unslow("cancelled") end
-                if (os.clock() - t0) > maxT then return unslow("timeout") end
-                task.wait(0.1); wt = wt + 0.1
-                local c2 = Players.LocalPlayer.Character
-                local r2 = c2 and c2:FindFirstChild("HumanoidRootPart")
-                local h2 = c2 and c2:FindFirstChildOfClass("Humanoid")
-                if not r2 or not h2 then return unslow("fail") end
-                if (r2.Position - wp.Position).Magnitude < (stair and _SW.STAIR_ARRIVE or 3.5) then break end
-
-                -- локальный объезд: низкое — прыжок, стена — пересчёт, обрыв — стоп, человек — вбок
-                local steer = nil
-                pcall(function() steer = lobSmartSteer(r2, h2, wp.Position, rpLOS) end)
-                if steer == "jump" then
-                    if stair then
-                        -- v25: на ступеньках НЕ прыгаем — человечек сам встаёт на
-                        -- ступень; прыжок тут = бодание в потолок и соскальзывание
-                        pcall(function() h2:MoveTo(wp.Position) end)
-                    else
-                        pcall(function() h2.Jump = true end)
-                    end
-                elseif steer == "wall" then
-                    blocked = blocked + 1
-                    if blocked >= 2 then abortPath = true break end
-                elseif steer == "void" then
-                    abortPath = true break
-                elseif type(steer) == "Vector3" then
-                    pcall(function() h2:MoveTo(steer) end)
-                end
-
-                if (r2.Position - wlast).Magnitude < 0.25 then
-                    wstuck = wstuck + 0.1
-                    if wstuck >= 0.7 then
-                        -- v23 FIX: если после 3 прыжков прогресса нет — это низкий потолок/
-                        -- решётка, прыгаем дальше бессмысленно: бросаем маршрут, пересчёт
-                        -- со смещением цели вбок (jitter) заведёт в обход
-                        wjumps = wjumps + 1
-                        if wjumps >= _SW.STUCK_JUMPS then abortPath = true break end
-                        if stair then
-                            -- v25: на лестнице прыжок — в последнюю очередь и только
-                            -- при свободном потолке; сначала «дожим» и боковой сдвиг
-                            if wjumps == 1 then
-                                pcall(function() h2:MoveTo(wp.Position) end)
-                            elseif not workspace:Raycast(r2.Position + Vector3.new(0, 4.5, 0),
-                                Vector3.new(0, _SW.CEIL_CLEAR, 0), rpLOS) then
-                                pcall(function() h2.Jump = true end)
-                            else
-                                pcall(function() h2:MoveTo(r2.Position + r2.CFrame.RightVector
-                                    * ((wjumps % 2 == 0) and 2 or -2)) end)
-                            end
-                        else
-                            pcall(function() h2.Jump = true end)
-                        end
-                        wstuck = 0
-                    end
-                else
-                    wstuck = 0
-                    wlast = r2.Position
-                end
-            end
-            if abortPath then
-                -- упёрлись: следующий расчёт пути — со смещением цели (другой маршрут)
-                -- v25: на лестнице смещение ВДОЛЬ марша — поперечное выкидывало
-                -- цель в ступени/перила и давало nopath
-                local d = Vector3.new(targetPos.X - r1.Position.X, 0, targetPos.Z - r1.Position.Z)
-                if d.Magnitude > 1 then
-                    if stair then
-                        jitter = d.Unit * ((math.random() < 0.5) and -1 or 1) * math.random(3, 6)
-                    else
-                        local perp = Vector3.new(-d.Unit.Z, 0, d.Unit.X)
-                        jitter = perp * ((math.random() < 0.5) and -1 or 1) * math.random(3, 6)
-                    end
-                end
-                break
-            end
-            idx = idx + 1
-        end
-
-        -- прогресс за перерасчёт пути
-        local cc = Players.LocalPlayer.Character
-        local cr = cc and cc:FindFirstChild("HumanoidRootPart")
-        local cur = cr and cr.Position or pos
-        if lastPos and (cur - lastPos).Magnitude < 0.5 then
-            stuckTicks = stuckTicks + 1
+        local path = pathfinding:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
+            WaypointSpacing = failures > 0 and _SW.STAIR_WP or 4 })
+        local ok = pcall(function() path:ComputeAsync(root.Position, goal) end)
+        reason = interrupted()
+        local waypoints
+        if not reason and ok and path.Status == Enum.PathStatus.Success then waypoints = path:GetWaypoints() end
+        path:Destroy()
+        if reason then return finish(reason) end
+        if not waypoints or #waypoints == 0 then
+            if failures > 0 then return finish("nopath") end
+            failures = failures + 1
+            task.wait(0.2)
         else
-            stuckTicks = 0
+            local retry
+            local index = 1
+            if #waypoints > 1 and waypoints[1].Action ~= Enum.PathWaypointAction.Jump
+                and waypointReached(waypoints[1].Position) then index = 2 end
+            for i = index, #waypoints do
+                local wp = waypoints[i]
+                local previous = waypoints[i - 1]
+                local climbing = previous and math.abs(wp.Position.Y - previous.Position.Y) >= _SW.STAIR_RISE
+                    and wp.Action ~= Enum.PathWaypointAction.Jump
+                if not ownsMovement and climbing and not stairSpeed then
+                    originalSpeed = hum.WalkSpeed
+                    stairSpeed = math.min(originalSpeed, math.max(8, originalSpeed * _SW.STAIR_SLOW))
+                    hum.WalkSpeed = stairSpeed
+                elseif not climbing then
+                    restoreSpeed()
+                end
+                if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                hum:MoveTo(wp.Position)
+                moved = true
+                local best = (root.Position - Vector3.new(wp.Position.X, wp.Position.Y + feetOffset, wp.Position.Z)).Magnitude
+                local lastProgress = os.clock()
+                local refreshAt = lastProgress + 5
+                while true do
+                    reason = interrupted()
+                    if reason then return finish(reason) end
+                    local live = getPos()
+                    if not live then return finish("cancelled") end
+                    if reachedGoal(live) then return finish("arrived") end
+                    if (live - goal).Magnitude >= _SW.REPATH_MOVE then
+                        retry = "moved"
+                        break
+                    end
+                    if waypointReached(wp.Position) then break end
+                    local distance = (root.Position - Vector3.new(wp.Position.X, wp.Position.Y + feetOffset, wp.Position.Z)).Magnitude
+                    local now = os.clock()
+                    if distance < best - 0.18 then
+                        best, lastProgress = distance, now
+                    elseif now - lastProgress >= (climbing and 2.3 or 1.5) then
+                        retry = "stuck"
+                        break
+                    end
+                    if now >= refreshAt then
+                        hum:MoveTo(wp.Position)
+                        refreshAt = now + 5
+                    end
+                    task.wait(0.1)
+                end
+                if retry then break end
+                failures = 0
+            end
+            if retry ~= "moved" then
+                failures = failures + 1
+                if failures >= 3 then return finish("stuck") end
+                hum:MoveTo(root.Position)
+                task.wait(0.15)
+            end
         end
-        lastPos = cur
-        if stuckTicks >= _SW.STUCK_LIMIT then return unslow("stuck") end
     end
 end
 
@@ -8411,17 +8272,31 @@ function lobSmartForceStep()
     local watchFresh = watch and ((os.clock() - (_smartWalk.lastThreatAt or -1e9)) < 60)
     local ang = math.random() * math.pi * 2
     if watchFresh then
-        local away = math.atan2(root.Position.Z - watch.Z, root.Position.X - watch.X)
-        ang = away + (math.random() - 0.5) * math.rad(200)
+        ang = math.atan2(root.Position.Z - watch.Z, root.Position.X - watch.X)
     end
-    pcall(function() hum:MoveTo(root.Position + Vector3.new(math.cos(ang) * 12, 0, math.sin(ang) * 12)) end)
-    -- v25: прыжок только при свободном потолке — «бодание» в арку/свод убрали
     local rpF = RaycastParams.new()
     rpF.FilterType = Enum.RaycastFilterType.Exclude
     local chF = Players.LocalPlayer.Character
     rpF.FilterDescendantsInstances = chF and { chF } or {}
-    if not workspace:Raycast(root.Position, Vector3.new(0, _SW.CEIL_CLEAR, 0), rpF) then
-        pcall(function() hum.Jump = true end)
+    rpF.RespectCanCollide = true
+    local down = Vector3.new(0, -7, 0)
+    local origin = root.Position
+    local floor = workspace:Raycast(origin, down, rpF)
+    if not floor then return end
+    for _, offset in ipairs({ 0, 35, -35, 70, -70, 105, -105, 180 }) do
+        if not watchFresh or math.abs(offset) <= 70 then
+            local a = ang + math.rad(offset)
+            local delta = Vector3.new(math.cos(a) * 4, 0, math.sin(a) * 4)
+            local mid = workspace:Raycast(origin + delta * 0.5, down, rpF)
+            local last = workspace:Raycast(origin + delta, down, rpF)
+            if mid and last and math.abs(floor.Position.Y - mid.Position.Y) <= 1.5
+                and math.abs(mid.Position.Y - last.Position.Y) <= 1.5
+                and not workspace:Raycast(origin, delta, rpF)
+                and not workspace:Raycast(origin - Vector3.new(0, 1.5, 0), delta, rpF) then
+                hum:MoveTo(last.Position)
+                return
+            end
+        end
     end
 end
 
@@ -9148,8 +9023,8 @@ function lobSmartWalkStart()
                         -- v24.7 FIX («ходит туда-сюда у собеседника»): пока разговор живой,
                         -- не догоняем каждое перемещение партнёра — подходим только если он
                         -- отошёл заметно дальше (CHAT_LEASH). Иначе стоим и разговариваем.
-                        elseif dist > (partnerLive and _SW.CHAT_LEASH or _SW.RESUME_DIST)
-                            or (gw.moving and dist > _SW.STOP_DIST) then
+                        elseif (gw.state == "travel" or gw.moving) and dist > _SW.STOP_DIST
+                            or dist > (partnerLive and _SW.CHAT_LEASH or _SW.RESUME_DIST) then
                             gw.moving = true
                             gw.arrivedAt = 0
                             if (gw.travelSince or 0) == 0 then gw.travelSince = now end
@@ -9187,17 +9062,12 @@ function lobSmartWalkStart()
                                 gw.target = nil
                                 gw.travelSince = 0
                             else
-                                -- живая цель: предсказание движения + личный отступ вбок
+                                -- Живая позиция игрока. Дистанцию встречи выдерживает навигация.
                                 local function livePos()
                                     local c = target.Character
                                     local r = c and c:FindFirstChild("HumanoidRootPart")
                                     if not r then return nil end
-                                    local v = r.AssemblyLinearVelocity
-                                    local off = r.CFrame.RightVector * (_SW.OFFSET * (gw.offsetSide or 1))
-                                    -- v23: адаптивное упреждение — раньше фиксированные 0.35с:
-                                    -- быстрый бегун систематически недооценивался, медленный — перелетал
-                                    local lead = math.clamp(0.25 + tspeed / 40, 0.25, 0.85)
-                                    return r.Position + Vector3.new(v.X, 0, v.Z) * lead + off
+                                    return r.Position
                                 end
                                 local function cancelApproach()
                                     return (not gw.active) or gw.target ~= target
@@ -9221,6 +9091,7 @@ function lobSmartWalkStart()
                                 else
                                     res = lobSmartApproach(livePos, cancelApproach, _SW.STOP_DIST)
                                 end
+                                if gw.target ~= target then return end
                                 gw.moving = false
                                 if res == "nopath" then
                                     gw.reachFail[target.UserId] = os.clock() + _SW.REACH_FAIL_SEC
@@ -9233,12 +9104,7 @@ function lobSmartWalkStart()
                                     local r0 = c0 and c0:FindFirstChild("HumanoidRootPart")
                                     if r0 then
                                         table.insert(gw.stuckZones, { pos = r0.Position, expireAt = os.clock() + _SW.STUCK_ZONE_SEC })
-                                        pcall(function() hum:MoveTo(r0.Position + r0.CFrame.RightVector * (gw.offsetSide or 1) * 8) end)
-                                        task.wait(0.5)
                                     end
-                                    pcall(function() hum.Jump = true end)
-                                    -- следующая попытка подойдёт с ДРУГОЙ стороны (обход препятствия)
-                                    gw.offsetSide = -(gw.offsetSide or 1)
                                     if gw.stuckCount >= 2 then
                                         gw.avoid[target.UserId] = os.clock() + _SW.AVOID_SEC
                                         gw.target = nil
@@ -9459,6 +9325,10 @@ function lobSmartWalkStart()
                 end
             end)
             if not ok then
+                if _smartWalk.approachRestore then
+                    pcall(_smartWalk.approachRestore)
+                    _smartWalk.approachRestore = nil
+                end
                 print("[SMARTWALK] error: " .. tostring(err))
                 task.wait(0.5)
             end
@@ -9468,6 +9338,11 @@ end
 
 function lobSmartWalkStop()
     _smartWalk.active = false
+    _smartWalk.moving = false
+    if _smartWalk.approachRestore then
+        pcall(_smartWalk.approachRestore)
+        _smartWalk.approachRestore = nil
+    end
     if _smartWalk.thread then pcall(task.cancel, _smartWalk.thread) _smartWalk.thread = nil end
     _smartWalk.target = nil
     _smartWalk.state = "wander"
@@ -11921,20 +11796,20 @@ end
 
 local PathfindingService = game:GetService("PathfindingService")
 -- §FOLLOW_MGR
-local FollowManager = { Target = nil, Active = false, LastPathUpdate = 0 }
+FollowManager = { Target = nil, Active = false, LastPathUpdate = 0 }
 
 stopFollow = function(p)
-    if FollowManager.Target then
-        local name = FollowManager.Target.DisplayName or FollowManager.Target.Name
+    local target = _followTarget or FollowManager.Target
+    if target then
+        local name = target.DisplayName or target.Name
+        stopFollowing()
         pushNotification("Follow Stopped", "No longer following " .. name, Color3.fromRGB(255, 100, 100))
-        FollowManager.Target = nil
-        FollowManager.Active = false
     end
 end
 
 requestFollow = function(p)
     Logger:Add("info", "Follow request from: " .. p.Name)
-    if FollowManager.Active and FollowManager.Target == p then 
+    if (_isFollowing and _followTarget == p) or (FollowManager.Active and FollowManager.Target == p) then
         Logger:Add("info", "Already following this target.")
         return 
     end
@@ -12544,12 +12419,14 @@ LOB_MODS = {
     ready         = false,
     env           = _G,
     promptHints   = {},   -- v24.1: подсказки [DO:тегов] от модов (попадают в промпт ИИ)
+    hintUsers     = {},
     abilities     = {},   -- v24.5: способности модов (api.ability) — расширяют блок HONESTY ABOUT ABILITIES
     libs          = {},   -- v24.1: общие библиотеки (LineOfBots/libs + api.defineLib)
     libLoaded     = {},   -- v24.1: имя -> true (библиотека уже загружена)
     exports       = {},   -- v24.1: экспорт модов для api.require("имя мода")
     metaCache     = {},   -- v24.1: кэш меты по именам модов
     patchChains   = {},   -- v25.1 (A16): ЕДИНЫЙ реестр цепочек патчей (имя → база + звенья)
+    actionChains  = {},
     logMax        = 500,  -- v25.1 (A13): размер кольцевого журнала (настраивается)
 }
 pcall(function() if getfenv then LOB_MODS.env = getfenv() or _G end end)
@@ -12557,7 +12434,7 @@ pcall(function() if getfenv then LOB_MODS.env = getfenv() or _G end end)
 function LOB_MODS.log(...)
     local parts = {}
     for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
-    local msg = table.concat(parts, " ")
+    local msg = table.concat(parts, " "):sub(1, 2048)
     table.insert(LOB_MODS.logBuf, os.date("%H:%M:%S") .. "  " .. msg)
     -- v25.1 (A13, отчёт Claude): кольцо 80 → LOB_MODS.logMax (500 по умолчанию) —
     -- шумный мод больше не вытесняет полезные записи за секунды
@@ -12644,6 +12521,212 @@ function LOB_MODS.writeFile(path, content)
     return (pcall(writefile, path, tostring(content or "")))
 end
 
+-- Per-mod storage. The operator sets limits in configs/mod_storage.json.
+local function storagePath(path, allowRoot)
+    if type(path) ~= "string" then return nil end
+    path = path:gsub("\\", "/"):lower()
+    if path == "" then return allowRoot and "" or nil end
+    if #path > 144 or path:sub(1, 1) == "/" or path:sub(-1) == "/" or path:find("//", 1, true) then return nil end
+    for part in path:gmatch("[^/]+") do
+        local stem = (part:match("^[^.]+") or ""):gsub(" +$", "")
+        if not part:match("^[a-z0-9_.%-][a-z0-9_. %-]*$") or part:match("[. ]$")
+            or stem == "con" or stem == "prn" or stem == "aux" or stem == "nul"
+            or stem:match("^com[0-9]$") or stem:match("^lpt[0-9]$") then return nil end
+    end
+    return path
+end
+
+function LOB_MODS.storagePolicy(filename)
+    local folder = filename:lower()
+    if storagePath(folder) ~= folder or folder:find("/", 1, true) then
+        folder = "~" .. filename:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+    local raw = LOB_MODS.readFile(LOB_MODS.CONFIGS .. "/mod_storage.json")
+    local ok, policy = false, nil
+    if raw and #raw <= 65536 then ok, policy = pcall(HttpService.JSONDecode, HttpService, raw) end
+    local row = ok and type(policy) == "table" and type(policy.mods) == "table" and policy.mods[filename]
+    local function limit(key, default)
+        local n = type(row) == "table" and row[key]
+        if type(n) == "number" and n >= 0 and n <= 9007199254740991 and n % 1 == 0 then return n end
+        return default
+    end
+    return {
+        path = LOB_MODS.CONFIGS .. "/mod-data/" .. folder,
+        files = limit("files", 64),
+        folders = limit("folders", 32),
+        bytes = limit("bytes", 4 * 1024 * 1024),
+        trusted = type(row) == "table" and row.trusted == true,
+    }
+end
+
+function LOB_MODS.makeStorage(mod)
+    local limits = mod.storagePolicy
+    local root = limits.path
+    local storeFile = ".store.json"
+    local index, busy
+    local function ensure(path)
+        if not isfolder(path) then makefolder(path) end
+        if not isfolder(path) then error("storage directory unavailable", 0) end
+    end
+    local function scan()
+        local state = { entries = {}, files = 0, folders = 0, bytes = 0 }
+        local pending = { "" }
+        for _, prefix in ipairs(pending) do
+            local dir = prefix == "" and root or root .. "/" .. prefix
+            for _, child in ipairs(listfiles(dir)) do
+                local name = child:match("([^/\\]+)$")
+                local relative = name and (prefix == "" and name or prefix .. "/" .. name)
+                if not relative or storagePath(relative) ~= relative or state.entries[relative] then
+                    error("invalid storage entry", 0)
+                end
+                local path = root .. "/" .. relative
+                if isfolder(path) then
+                    state.entries[relative] = { folder = true }
+                    state.folders = state.folders + 1
+                    pending[#pending + 1] = relative
+                else
+                    local content = readfile(path)
+                    if type(content) ~= "string" then error("storage file unavailable", 0) end
+                    state.entries[relative] = { bytes = #content }
+                    state.files = state.files + 1
+                    state.bytes = state.bytes + #content
+                end
+            end
+        end
+        return state
+    end
+    local function operate(fn)
+        if not (mod.alive or mod.unloading) then return nil, "inactive" end
+        if busy then return nil, "busy" end
+        busy = true
+        local ok, result, reason = pcall(function()
+            if not index then
+                ensure(LOB_MODS.CONFIGS .. "/mod-data")
+                ensure(root)
+                index = scan()
+            end
+            return fn(index)
+        end)
+        busy = false
+        if not ok then index = nil; return nil, "storage-unavailable" end
+        return result, reason
+    end
+    local function publicPath(path, allowRoot)
+        local relative = storagePath(path, allowRoot)
+        if relative and (relative == storeFile or relative:sub(1, #storeFile + 1) == storeFile .. "/") then return nil end
+        return relative
+    end
+    local function write(relative, content)
+        if type(content) ~= "string" then return false, "invalid-content" end
+        local done, err = operate(function(state)
+            local entry = state.entries[relative]
+            if entry and entry.folder then return nil, "is-directory" end
+            local parent = relative:match("^(.+)/[^/]+$")
+            if parent and not (state.entries[parent] and state.entries[parent].folder) then return nil, "missing-directory" end
+            local bytes = state.bytes - (entry and entry.bytes or 0) + #content
+            if (not entry and state.files >= limits.files) or (bytes > limits.bytes and (not entry or bytes > state.bytes)) then
+                return nil, "quota-exceeded"
+            end
+            local path = root .. "/" .. relative
+            if writefile(path, content) == false or readfile(path) ~= content then error("write failed", 0) end
+            state.entries[relative] = { bytes = #content }
+            if not entry then state.files = state.files + 1 end
+            state.bytes = bytes
+            return true
+        end)
+        return done == true, err
+    end
+    return {
+        save = function(content) return write(storeFile, content) end,
+        load = function()
+            return operate(function(state)
+                local entry = state.entries[storeFile]
+                if entry and not entry.folder then return readfile(root .. "/" .. storeFile) end
+            end)
+        end,
+        write = function(path, content)
+            local relative = publicPath(path)
+            if not relative then return false, "invalid-path" end
+            return write(relative, content)
+        end,
+        read = function(path)
+            local relative = publicPath(path)
+            if not relative then return nil, "invalid-path" end
+            return operate(function(state)
+                local entry = state.entries[relative]
+                if not entry or entry.folder then return nil, "not-found" end
+                return readfile(root .. "/" .. relative)
+            end)
+        end,
+        mkdir = function(path)
+            local relative = publicPath(path)
+            if not relative then return false, "invalid-path" end
+            local done, err = operate(function(state)
+                local current, missing = "", {}
+                for part in relative:gmatch("[^/]+") do
+                    current = current == "" and part or current .. "/" .. part
+                    local entry = state.entries[current]
+                    if entry and not entry.folder then return nil, "not-directory" end
+                    if not entry then missing[#missing + 1] = current end
+                end
+                if #missing > 0 and state.folders + #missing > limits.folders then return nil, "quota-exceeded" end
+                for _, dir in ipairs(missing) do
+                    ensure(root .. "/" .. dir)
+                    state.entries[dir] = { folder = true }
+                    state.folders = state.folders + 1
+                end
+                return true
+            end)
+            return done == true, err
+        end,
+        list = function(path)
+            local relative = publicPath(path or "", true)
+            if not relative then return nil, "invalid-path" end
+            return operate(function(state)
+                if relative ~= "" and not (state.entries[relative] and state.entries[relative].folder) then
+                    return nil, "not-directory"
+                end
+                local result = {}
+                for name in pairs(state.entries) do
+                    if name ~= storeFile and (name:match("^(.+)/[^/]+$") or "") == relative then
+                        result[#result + 1] = name
+                    end
+                end
+                table.sort(result)
+                return result
+            end)
+        end,
+        remove = function(path)
+            local relative = publicPath(path)
+            if not relative then return false, "invalid-path" end
+            local done, err = operate(function(state)
+                local entry = state.entries[relative]
+                if not entry then return nil, "not-found" end
+                if entry.folder then
+                    local prefix = relative .. "/"
+                    for name in pairs(state.entries) do
+                        if name:sub(1, #prefix) == prefix then return nil, "not-empty" end
+                    end
+                    if delfolder(root .. "/" .. relative) == false or isfolder(root .. "/" .. relative) then
+                        error("remove failed", 0)
+                    end
+                    state.folders = state.folders - 1
+                else
+                    local path = root .. "/" .. relative
+                    if delfile(path) == false then error("remove failed", 0) end
+                    local readable, previous = pcall(readfile, path)
+                    if readable and type(previous) == "string" then error("remove failed", 0) end
+                    state.files = state.files - 1
+                    state.bytes = state.bytes - entry.bytes
+                end
+                state.entries[relative] = nil
+                return true
+            end)
+            return done == true, err
+        end,
+    }
+end
+
 -- v24.6 ФИКС (критичный): единая точка компиляции чанков.
 -- БАГ ДО: 4 места (loadMetaCache, api.data, loadLib, loadOne) звали глобальный
 -- loadstring БЕЗ ПРОВЕРКИ — на инжекторе без loadstring (есть только load) каждый
@@ -12671,7 +12754,8 @@ end
 function LOB_MODS.execDataTable(src, chunkname)
     local fn, err = LOB_MODS.loadChunk(src, chunkname)
     if not fn then return nil, err end
-    pcall(function() if setfenv then setfenv(fn, {}) end end)
+    local installed = pcall(setfenv, fn, {})
+    if not installed then return nil, "setfenv unavailable" end
     local ok, res = pcall(fn)
     if ok and type(res) == "table" then return res, nil end
     return nil, ok and "not-a-table" or tostring(res)
@@ -12690,6 +12774,73 @@ function LOB_MODS.depsMissing(meta)
     end
     if #missing == 0 then return nil end
     return missing
+end
+
+function LOB_MODS.checkMeta(meta)
+    local required = type(meta) == "table" and meta.apiVersion
+    if required then
+        local function parts(v)
+            local a, b, c = tostring(v):match("^v?(%d+)%.(%d+)%.?(%d*)$")
+            return tonumber(a) or 0, tonumber(b) or 0, tonumber(c) or 0
+        end
+        local a, b, c = parts(LOB_MODS.VERSION)
+        local x, y, z = parts(required)
+        if x > a or (x == a and (y > b or (y == b and z > c))) then
+            return "старый кит", "моду нужен лоадер " .. tostring(required) .. " (сейчас " .. LOB_MODS.VERSION .. ")"
+        end
+    end
+    local missing = LOB_MODS.depsMissing(meta)
+    if missing then return "ожидает", "нет: " .. table.concat(missing, ", ") end
+end
+
+function LOB_MODS.setAction(mod, name, handler)
+    local handlers = LOB_CORE.ACTION_HANDLERS
+    local chain = LOB_MODS.actionChains[name]
+    if not chain then
+        chain = { base = handlers[name], links = {} }
+        LOB_MODS.actionChains[name] = chain
+    end
+    for i = #chain.links, 1, -1 do
+        if chain.links[i].mod == mod then table.remove(chain.links, i) break end
+    end
+    table.insert(chain.links, { mod = mod, handler = handler })
+    mod.ownActions[name] = true
+    handlers[name] = handler
+end
+
+function LOB_MODS.dropActions(mod)
+    for name in pairs(mod.ownActions) do
+        local chain = LOB_MODS.actionChains[name]
+        if chain then
+            for i = #chain.links, 1, -1 do
+                if chain.links[i].mod == mod then table.remove(chain.links, i) break end
+            end
+            local top = chain.links[#chain.links]
+            if top then
+                LOB_CORE.ACTION_HANDLERS[name] = top.handler
+            else
+                LOB_CORE.ACTION_HANDLERS[name] = chain.base
+                LOB_MODS.actionChains[name] = nil
+            end
+        end
+    end
+    mod.ownActions = {}
+end
+
+function LOB_MODS.removeHint(mod, text)
+    if not mod.ownHints[text] then return false end
+    mod.ownHints[text] = nil
+    local users = LOB_MODS.hintUsers[text] - 1
+    if users > 0 then
+        LOB_MODS.hintUsers[text] = users
+    else
+        LOB_MODS.hintUsers[text] = nil
+        for i, hint in ipairs(LOB_MODS.promptHints) do
+            if hint == text then table.remove(LOB_MODS.promptHints, i) break end
+        end
+        ClientSettings._sysPromptBuilt = nil
+    end
+    return true
 end
 
 -- v25.1 (A16, отчёт Claude): ЕДИНЫЙ РЕЕСТР ЦЕПОЧЕК ПАТЧЕЙ.
@@ -12766,6 +12917,30 @@ end
 function LOB_MODS.saveMetaCache()
     LOB_MODS.writeFile(LOB_MODS.CONFIGS .. "/" .. LOB_MODS.METACACHE_FILE,
         "return " .. LOB_STATE.lobModSer(LOB_MODS.metaCache, ""))
+end
+
+local function modMetadata(source, allowPermissions)
+    local result = {}
+    for key, maxLength in pairs({ title = 160, icon = 160, description = 512, id = 128, apiVersion = 32, version = 32 }) do
+        local value = rawget(source, key)
+        if type(value) == "string" and #value <= maxLength then result[key] = value end
+    end
+    for _, key in ipairs({ "instant", "requiresRejoin" }) do
+        local value = rawget(source, key)
+        if type(value) == "boolean" then result[key] = value end
+    end
+    for _, key in ipairs(allowPermissions and { "requires", "permissions" } or { "requires" }) do
+        local values = rawget(source, key)
+        if type(values) == "table" then
+            result[key] = {}
+            for i = 1, 32 do
+                local value = rawget(values, i)
+                if type(value) ~= "string" or #value > 128 then break end
+                result[key][i] = value
+            end
+        end
+    end
+    return result
 end
 
 function LOB_MODS.loadMetaCache()
@@ -13071,6 +13246,7 @@ end
 -- ── API МОДА ───────────────────────────────────────────────────────────────
 function LOB_MODS.makeAPI(mod)
     local api = {}
+    local storage = LOB_MODS.makeStorage(mod)
     api.name = mod.name
     api.folder = LOB_MODS.FOLDER
     api.version = LOB_MODS.VERSION
@@ -13257,26 +13433,26 @@ function LOB_MODS.makeAPI(mod)
     function api.data()
         if not mod.storeLoaded then
             mod.storeLoaded = true
-            local raw = LOB_MODS.readFile(LOB_MODS.CONFIGS .. "/data/" .. mod.name .. ".data")
-            if not raw then raw = LOB_MODS.readFile(mod.path .. ".data") end  -- фолбэк v24
+            local raw, err = storage.load()
             if raw then
-                -- v25.1 (A2): хранилище мода — только данные, пустое окружение.
-                -- БАГ ДО: `return game:GetService(...)...` в файле данных ИСПОЛНЯЛСЯ.
-                local res, err = LOB_MODS.execDataTable("return " .. raw, "=moddata")
-                if res then mod.store = res
-                elseif err then LOB_MODS.log("[" .. mod.name .. "] data: повреждённые данные (" .. tostring(err) .. ") — старт с пустым хранилищем") end
+                local ok, res = pcall(HttpService.JSONDecode, HttpService, raw)
+                if ok and type(res) == "table" then mod.store = res
+                else LOB_MODS.log("[" .. mod.name .. "] data: повреждённый JSON") end
+            elseif not err then
+                local legacy = LOB_MODS.readFile(LOB_MODS.CONFIGS .. "/data/" .. mod.name .. ".data")
+                    or LOB_MODS.readFile(mod.path .. ".data")
+                if legacy and #legacy <= mod.storagePolicy.bytes then
+                    local res = LOB_MODS.execDataTable(legacy:match("^%s*return%s") and legacy or ("return " .. legacy), "=moddata")
+                    if res then mod.store = res end
+                end
             end
         end
         return mod.store
     end
     function api.saveData()
-        pcall(function()
-            if isfolder and makefolder and not isfolder(LOB_MODS.CONFIGS .. "/data") then
-                makefolder(LOB_MODS.CONFIGS .. "/data")
-            end
-        end)
-        return LOB_MODS.writeFile(LOB_MODS.CONFIGS .. "/data/" .. mod.name .. ".data",
-            "return " .. LOB_STATE.lobModSer(api.data(), ""))
+        local ok, raw = pcall(HttpService.JSONEncode, HttpService, api.data())
+        if not ok then return false, "invalid-data" end
+        return storage.save(raw)
     end
 
     -- ══ UI (вкладки/секции/элементы — в любые вкладки, даже родные) ══
@@ -13498,20 +13674,22 @@ function LOB_MODS.makeAPI(mod)
     --           instant=false, requiresRejoin=true }
     -- instant=false / requiresRejoin=true → тоггл покажет «перезайдите…» вместо мгновенного вкл/выкл
     function api.meta(tbl)
-        if type(tbl) ~= "table" then return mod.meta end
-        for k, v in pairs(tbl) do mod.meta[k] = v end
-        -- кэш: чтобы иконка/название/зависимости были видны даже когда мод выключен.
-        -- v25.1 (A1/A14): в мете живут права (permissions), зависимости (requires)
-        -- и минимальная версия кита (apiVersion) — все кэшируются.
-        local cached = {}
-        for _, k in ipairs({ "title", "icon", "description", "instant", "requiresRejoin",
-                             "requires", "apiVersion", "id", "version" }) do
-            cached[k] = mod.meta[k]
+        if type(tbl) ~= "table" then
+            return mod.storagePolicy.trusted and mod.meta or modMetadata(mod.meta, true)
         end
-        LOB_MODS.metaCache[mod.name] = cached
+        local values = mod.storagePolicy.trusted and tbl or modMetadata(tbl, true)
+        for k, v in pairs(values) do mod.meta[k] = v end
+        LOB_MODS.metaCache[mod.name] = modMetadata(mod.meta, false)
         LOB_MODS.saveMetaCache()
+        if mod.loading then
+            local status, err = LOB_MODS.checkMeta(mod.meta)
+            if status then
+                mod.blockedStatus, mod.blockedError = status, err
+                error(err, 0)
+            end
+        end
         if mod.meta.title or mod.meta.icon or mod.meta.description then LOB_MODS.refreshGUI() end
-        return mod.meta
+        return mod.storagePolicy.trusted and mod.meta or modMetadata(mod.meta, true)
     end
 
     -- ══ v24.1: HOOK — замена ЛЮБОЙ функции (даже file-scope локала) на ВСЕХ точках вызова ══
@@ -13606,7 +13784,7 @@ function LOB_MODS.makeAPI(mod)
     -- Старое поведение: lob.meta{legacyEnv=true}.
     local PERMISSIONS = { fs = true, net = true, keys = true, unsafe = true, all = true }
     mod._perm = function(p)
-        if not PERMISSIONS[p] then return false end
+        if not PERMISSIONS[p] or (p ~= "fs" and not mod.storagePolicy.trusted) then return false end
         local perms = mod.meta and mod.meta.permissions
         if type(perms) == "table" then
             for _, x in ipairs(perms) do if x == p or x == "all" then return true end end
@@ -13615,40 +13793,19 @@ function LOB_MODS.makeAPI(mod)
     end
     function api.hasPerm(p) return mod._perm(p) end
 
-    -- ══ v25.1 (A1): файлы — только через api.fs с правом "fs" ══
-    local fsAPI = {}
-    local function keyFilePath(p)
-        return tostring(p or ""):lower():find("lob_[%w_]*key", 1, false) ~= nil
-    end
-    function fsAPI.list(dir)
-        if not mod._perm("fs") then return nil end
-        local ok, res = pcall(listfiles, tostring(dir or LOB_MODS.FOLDER))
-        return (ok and type(res) == "table") and res or nil
-    end
-    function fsAPI.read(path)
-        if not mod._perm("fs") then
-            LOB_MODS.log("[" .. mod.name .. "] fs.read запрещён — нет права \"fs\"")
-            return nil
+    -- api.fs разрешает операции в своей папке с правом "fs" и квотой из настроек владельца.
+    api.fs = {}
+    for _, method in ipairs({ "list", "read", "write", "mkdir", "remove" }) do
+        local operation = storage[method]
+        local modifies = method ~= "list" and method ~= "read"
+        api.fs[method] = function(...)
+            if not mod._perm("fs") then
+                if modifies then return false, "permission-denied" end
+                return nil, "permission-denied"
+            end
+            return operation(...)
         end
-        -- v25.1: файлы КЛЮЧЕЙ API не отдаём без отдельного права "keys"
-        if keyFilePath(path) and not mod._perm("keys") then
-            LOB_MODS.log("[" .. mod.name .. "] fs.read запрещён — файл ключей, нужно право \"keys\"")
-            return nil
-        end
-        return LOB_MODS.readFile(tostring(path or ""))
     end
-    function fsAPI.write(path, content)
-        if not mod._perm("fs") then
-            LOB_MODS.log("[" .. mod.name .. "] fs.write запрещён — нет права \"fs\"")
-            return false
-        end
-        if keyFilePath(path) and not mod._perm("keys") then
-            LOB_MODS.log("[" .. mod.name .. "] fs.write запрещён — файл ключей, нужно право \"keys\"")
-            return false
-        end
-        return LOB_MODS.writeFile(tostring(path or ""), content)
-    end
-    api.fs = fsAPI
 
     -- ══ v25.1 (A1): сеть — только через api.http с правом "net" ══
     api.http = {
@@ -13687,11 +13844,7 @@ function LOB_MODS.makeAPI(mod)
     local ahProxy = setmetatable({}, {
         __index = LOB_CORE.ACTION_HANDLERS,
         __newindex = function(_, k, v)
-            if mod.savedHandlers[k] == nil then
-                mod.savedHandlers[k] = LOB_CORE.ACTION_HANDLERS[k] or false  -- false = родного не было
-            end
-            mod.ownActions[k] = true
-            LOB_CORE.ACTION_HANDLERS[k] = v
+            if mod.alive then LOB_MODS.setAction(mod, k, v) end
         end,
     })
     local coreProxy = setmetatable({}, {
@@ -13717,31 +13870,15 @@ function LOB_MODS.makeAPI(mod)
     -- Подсказка попадёт в системный промпт, и бот начнёт сам использовать тег.
     function api.action(name, handler, hint)
         name = tostring(name or "")
-        if name == "" or type(handler) ~= "function" then return false end
+        if name == "" or type(handler) ~= "function" or not mod.alive then return false end
         local core = LOB_CORE
         if core and core.ACTION_HANDLERS then
-            -- v24.6 ФИКС: сохраняем родной обработчик тега. БАГ ДО: выгрузка мода делала
-            -- ACTION_HANDLERS[name] = nil — если мод переопределил РОДНОЙ тег (wave/follow/…),
-            -- он умирал до конца сессии даже после выгрузки мода
-            if mod.savedHandlers[name] == nil then
-                mod.savedHandlers[name] = core.ACTION_HANDLERS[name] or false  -- false = родного не было
-            end
-            core.ACTION_HANDLERS[name] = function(p, arg)
+            LOB_MODS.setAction(mod, name, function(p, arg)
                 local okA, errA = pcall(handler, p, arg)
                 if not okA then LOB_MODS.log("[" .. mod.name .. "] action '" .. name .. "': " .. tostring(errA)) end
-            end
-            mod.ownActions[name] = true
+            end)
         end
-        if hint then
-            local h = "[DO:" .. name .. "] " .. tostring(hint)
-            local known = false
-            for _, x in ipairs(LOB_MODS.promptHints) do if x == h then known = true break end end
-            if not known then
-                table.insert(LOB_MODS.promptHints, h)
-                table.insert(mod.ownHints, h)
-                ClientSettings._sysPromptBuilt = nil  -- пересобрать системный промпт
-            end
-        end
+        if hint then api.hint("[DO:" .. name .. "] " .. tostring(hint)) end
         return true
     end
 
@@ -13751,23 +13888,19 @@ function LOB_MODS.makeAPI(mod)
     -- НЕ хукай makeSystemPrompt ради дописать текст — это штатный способ.
     function api.hint(text)
         text = tostring(text or "")
-        if text == "" then return false end
-        for _, x in ipairs(LOB_MODS.promptHints) do if x == text then return true end end
-        table.insert(LOB_MODS.promptHints, text)
-        table.insert(mod.ownHints, text)
-        ClientSettings._sysPromptBuilt = nil  -- пересобрать системный промпт
+        if text == "" or not mod.alive then return false end
+        if mod.ownHints[text] then return true end
+        mod.ownHints[text] = true
+        local users = LOB_MODS.hintUsers[text] or 0
+        if users == 0 then
+            table.insert(LOB_MODS.promptHints, text)
+            ClientSettings._sysPromptBuilt = nil
+        end
+        LOB_MODS.hintUsers[text] = users + 1
         return true
     end
     function api.removeHint(text)
-        text = tostring(text or "")
-        for i = #LOB_MODS.promptHints, 1, -1 do
-            if LOB_MODS.promptHints[i] == text then
-                table.remove(LOB_MODS.promptHints, i)
-                ClientSettings._sysPromptBuilt = nil
-                return true
-            end
-        end
-        return false
+        return LOB_MODS.removeHint(mod, tostring(text or ""))
     end
 
     -- ══ v24.5: МОДОВЫЕ СПОСОБНОСТИ — api.ability(name, description) (запрос P1) ══
@@ -13855,10 +13988,74 @@ function LOB_MODS.makeAPI(mod)
 end
 
 -- ── ЗАГРУЗКА / ВЫГРУЗКА ────────────────────────────────────────────────────
+local function managedEnvironment(api, mod)
+    local safe = { name = api.name, version = api.version, folder = mod.storagePolicy.path, fs = api.fs }
+    for _, key in ipairs({
+        "meta", "data", "saveData", "hasPerm", "onUnload", "onUIRebuild", "every", "delay",
+        "log", "notify", "say", "hint", "removeHint", "ability", "removeAbility", "export",
+    }) do safe[key] = api[key] end
+
+    local function playerInfo(player)
+        if not player then return nil end
+        return { UserId = player.UserId, Name = player.Name, DisplayName = player.DisplayName }
+    end
+    local events = {
+        tick = true, botSay = true, uiRebuild = true, modsLoaded = true,
+        modLoaded = true, modUnloaded = true, modError = true, modExport = true,
+    }
+    function safe.on(event, fn)
+        if type(fn) ~= "function" then return end
+        if event == "chat" or event == "playerJoin" or event == "playerLeave" then
+            api.on(event, function(player, text) fn(playerInfo(player), text) end)
+        elseif event == "action" then
+            api.on(event, function(name, player, arg) fn(name, playerInfo(player), arg) end)
+        elseif events[event] then
+            api.on(event, fn)
+        end
+    end
+    function safe.action(name, handler, hint)
+        if type(handler) ~= "function" then return false end
+        return api.action(name, function(player, arg) handler(playerInfo(player), arg) end, hint)
+    end
+    function safe.require(name)
+        local provider = type(name) == "string" and LOB_MODS.mods[name]
+        if provider and not provider.storagePolicy.trusted then return api.require(name) end
+    end
+
+    safe.ui = {}
+    for _, key in ipairs({
+        "ensureTab", "removeTab", "switchTab", "tabExists", "addSection",
+        "addToggle", "addButton", "addSlider", "addDropdown", "addTextbox",
+    }) do
+        local operation = api.ui[key]
+        safe.ui[key] = function(...) return not not operation(...) end
+    end
+    function safe.ui.addLabel(...)
+        local label = api.ui.addLabel(...)
+        if not label then return nil end
+        return { setText = function(text)
+            if label.Parent then label.Text = tostring(text) end
+        end }
+    end
+
+    return {
+        lob = safe, api = safe, assert = assert, error = error, ipairs = ipairs, pairs = pairs, next = next,
+        pcall = pcall, xpcall = xpcall, print = api.log, select = select, tonumber = tonumber, tostring = tostring,
+        type = type, typeof = typeof, unpack = unpack, setmetatable = setmetatable, getmetatable = getmetatable,
+        rawget = rawget, rawset = rawset, rawequal = rawequal,
+        math = table.clone(math), string = table.clone(string), table = table.clone(table), utf8 = table.clone(utf8),
+        os = { clock = os.clock, time = os.time, date = os.date, difftime = os.difftime },
+    }
+end
+
 function LOB_MODS.loadOne(path, preDisabled, registerOnly)
     local fname = path:match("([^/\\]+)$") or path
     local base = fname:gsub("%.[^%.]*$", "")
-    if LOB_MODS.mods[base] then LOB_MODS.unloadOne(base, true) end
+    local existing = LOB_MODS.mods[base]
+    if existing and (existing.loading or existing.unloading) then return existing end
+    if existing then LOB_MODS.unloadOne(base, true) end
+    LOB_MODS.loadMetaCache()
+    local cachedMeta = LOB_MODS.metaCache[base]
     local mod = {
         name = base, path = path, alive = true, disabled = preDisabled and true or false,
         status = preDisabled and "отключён" or "загрузка…", err = nil,
@@ -13867,46 +14064,25 @@ function LOB_MODS.loadOne(path, preDisabled, registerOnly)
         unloadFn = nil, unloadFns = {}, scopes = {}, patchedNames = {},  -- v25.1: A5/A16
         uiSpec = {}, _replaying = false, api = nil,                      -- v25.1: A10 (спека UI)
         waitingDeps = nil,                                               -- v25.1: A14
-        loadedAt = os.clock(),
+        loadedAt = os.clock(), storagePolicy = LOB_MODS.storagePolicy(fname),
         meta = {}, ownActions = {}, ownHints = {}, ownAbilities = {}, hooks = {}, textPatches = {},  -- v24.1 + ownAbilities v24.5
-        savedHandlers = {},  -- v24.6: родные [DO:обработчики], снятые модом — возвращаются при выгрузке
     }
     -- v24.1: выключенный мод показывает кэш меты (иконка/название/флаг перезапуска)
-    if preDisabled then
-        LOB_MODS.loadMetaCache()
-        local cm = LOB_MODS.metaCache[base]
-        if type(cm) == "table" then
-            for k, v in pairs(cm) do mod.meta[k] = v end
-        end
-    end
     LOB_MODS.mods[base] = mod
     table.insert(LOB_MODS.order, base)
-    if preDisabled then return mod end
-    if registerOnly then
-        -- v25.1 (A14): регистрация БЕЗ выполнения — мод «ожидает» зависимости
-        mod.status = "ожидает"
-        return mod
-    end
-    -- v25.1 (A14): гейт apiVersion ДО выполнения (по кэшу меты прошлой загрузки).
-    -- Мод, требующий более новый кит, не запускается с понятным статусом вместо
-    -- падения посреди chunk'а.
-    do
-        local av = mod.meta and mod.meta.apiVersion
-        if av and LOB_MODS.VERSION then
-            local function vn(v)
-                local a, b, c = tostring(v or ""):match("v?(%d+)%.(%d+)%.?(%d*)")
-                return tonumber(a) or 0, tonumber(b) or 0, tonumber(c) or 0
-            end
-            local ma, mb, mc = vn(LOB_MODS.VERSION)
-            local na, nb, nc = vn(av)
-            if na > ma or (na == ma and nb > mb) or (na == ma and nb == mb and nc > mc) then
-                mod.status, mod.err = "старый кит",
-                    "моду нужен лоадер " .. tostring(av) .. " (сейчас " .. tostring(LOB_MODS.VERSION) .. ")"
-                LOB_MODS.log(mod.name .. ": " .. mod.err)
-                if LOB_MODS.fire then pcall(LOB_MODS.fire, "modError", base, mod.err) end
-                return mod
-            end
+    local blockedStatus, blockedError
+    if not preDisabled then blockedStatus, blockedError = LOB_MODS.checkMeta(cachedMeta) end
+    if preDisabled or registerOnly or blockedStatus then
+        if type(cachedMeta) == "table" then
+            for key, value in pairs(cachedMeta) do mod.meta[key] = value end
         end
+        mod.alive = false
+        if not preDisabled then mod.status, mod.err = blockedStatus or "ожидает", blockedError end
+        if blockedStatus == "старый кит" then
+            LOB_MODS.log(base .. ": " .. blockedError)
+            LOB_MODS.fire("modError", base, blockedError)
+        end
+        return mod
     end
     local src = LOB_MODS.readFile(path)
     if not src then
@@ -13923,14 +14099,9 @@ function LOB_MODS.loadOne(path, preDisabled, registerOnly)
     end
     local api = LOB_MODS.makeAPI(mod)
     mod.api = api  -- v25.1 (A10): спека UI переигрывается через mod.api.ui.*
-    -- v25.1 (A1, отчёт Claude): ОКРУЖЕНИЕ МОДА — ПЕСОЧНИЦА ПО УМОЛЧАНИЮ.
-    -- БАГ ДО: окружение с __index = _G отдавало моду ВСЁ (readfile/writefile/request/
-    -- loadstring/hookfunction/getgenv/debug) — любой файл в mods/ читал файлы ключей
-    -- и мог отправить их наружу, а опечатка в глобале молча портила бота.
-    -- Теперь: опасные глобалы не видны напрямую (только api.fs/api.http/api.unsafe
-    -- с правами из lob.meta{permissions={...}}), присвоение глобала из мода попадает
-    -- в ПРИВАТНУЮ таблицу мода (в _G — через api.set или lob.meta{legacyGlobals=true}).
-    -- Обратная совместимость: lob.meta{legacyEnv=true} возвращает старое поведение.
+    local env
+    -- Доступ к прежнему окружению разрешает только конфиг владельца. Обычному
+    -- моду передаём отдельное окружение с ограниченным API и личным хранилищем.
     do
         local privateGlobals = {}
         local DENY = {
@@ -13947,8 +14118,10 @@ function LOB_MODS.loadOne(path, preDisabled, registerOnly)
             local m = mod.meta or {}
             return m.legacyEnv == true or m.legacyGlobals == true
         end
-        local env = setmetatable({ lob = api, api = api }, {
+        if mod.storagePolicy.trusted then
+            env = setmetatable({ lob = api, api = api }, {
             __index = function(_, k)
+                if privateGlobals[k] ~= nil then return privateGlobals[k] end
                 if legacyMode() then return LOB_MODS.env[k] end
                 local need = DENY[k]
                 if need and not mod._perm(need) then
@@ -13971,12 +14144,28 @@ function LOB_MODS.loadOne(path, preDisabled, registerOnly)
                     privateGlobals[k] = v
                 end
             end,
-        })
+            })
+        else
+            env = managedEnvironment(api, mod)
+        end
         mod.privateGlobals = privateGlobals
-        pcall(setfenv, chunk, env)
+        local installed, correctEnv = pcall(function()
+            setfenv(chunk, env)
+            return type(getfenv) ~= "function" or getfenv(chunk) == env
+        end)
+        if not installed or not correctEnv then
+            mod.alive = false
+            mod.status, mod.err = "ошибка", "setfenv: среда мода недоступна"
+            LOB_MODS.log(base .. ": " .. mod.err)
+            LOB_MODS.fire("modError", base, mod.err)
+            LOB_MODS.refreshGUI()
+            return mod
+        end
     end
-    local ok, res = pcall(chunk, api)
-    if ok then
+    mod.loading = true
+    local ok, res = pcall(chunk, env.api)
+    mod.loading = false
+    if ok and not mod.blockedStatus then
         if type(res) == "table" then
             -- v25.1 (A5): return { onUnload = ... } ДОБАВЛЯЕТСЯ в список (не затирает)
             if type(res.onUnload) == "function" then
@@ -13987,37 +14176,35 @@ function LOB_MODS.loadOne(path, preDisabled, registerOnly)
             -- v24.1: мета можно вернуть и таблицей: return { title=…, icon=…, instant=false }
             local src = rawget(res, "meta")
             if type(src) ~= "table" then src = res end
-            for _, k in ipairs({ "title", "icon", "description", "instant", "requiresRejoin",
-                                 "requires", "apiVersion", "id", "version" }) do
-                local v = rawget(src, k)
-                if v ~= nil then mod.meta[k] = v end
-            end
-            local cached = {}
-            for _, k in ipairs({ "title", "icon", "description", "instant", "requiresRejoin",
-                                 "requires", "apiVersion", "id", "version" }) do
-                cached[k] = mod.meta[k]
-            end
-            LOB_MODS.metaCache[base] = cached
+            for k, v in pairs(modMetadata(src, false)) do mod.meta[k] = v end
+            LOB_MODS.metaCache[base] = modMetadata(mod.meta, false)
             LOB_MODS.saveMetaCache()
+            mod.blockedStatus, mod.blockedError = LOB_MODS.checkMeta(mod.meta)
         end
+    end
+    if ok and not mod.blockedStatus then
         mod.status = "загружен"
         LOB_MODS.log("мод загружен: " .. base)
         LOB_MODS.fire("modLoaded", base)
         LOB_MODS.notify("Мод-лоадер", "Мод загружен: " .. base)
     else
-        mod.status, mod.err = "ошибка", tostring(res)
-        LOB_MODS.log("ОШИБКА мода " .. base .. ": " .. tostring(res))
-        LOB_MODS.notify("Ошибка мода: " .. base, tostring(res):sub(1, 120))
-        -- v25.1 (A7): событие ошибки мода (было в списке отсутствующих у отчёта Claude)
-        if LOB_MODS.fire then pcall(LOB_MODS.fire, "modError", base, tostring(res)) end
+        LOB_MODS.unloadOne(base, true, true)
+        mod.status = mod.blockedStatus or "ошибка"
+        mod.err = mod.blockedError or tostring(res)
+        if mod.status ~= "ожидает" then
+            LOB_MODS.log("ОШИБКА мода " .. base .. ": " .. mod.err)
+            LOB_MODS.notify("Ошибка мода: " .. base, mod.err:sub(1, 120))
+            LOB_MODS.fire("modError", base, mod.err)
+        end
     end
     LOB_MODS.refreshGUI()
     return mod
 end
 
-function LOB_MODS.unloadOne(name, silent)
+function LOB_MODS.unloadOne(name, silent, keepRecord)
     local mod = LOB_MODS.mods[name]
-    if not mod then return false end
+    if not mod or mod.unloading or mod.loading then return false end
+    mod.unloading = true
     mod.alive = false
     -- v25.1 (A5): уборка — список unloadFns в ОБРАТНОМ порядке, каждый под pcall
     -- (баг-до: один слот, второй api.onUnload затирал первый)
@@ -14063,30 +14250,8 @@ function LOB_MODS.unloadOne(name, silent)
     end
     -- v24.1: убрать [DO:теги] мода и его подсказки из промпта
     do
-        local core = LOB_CORE
-        for name in pairs(mod.ownActions) do
-            if core and core.ACTION_HANDLERS then
-                -- v24.6: возвращаем родной обработчик (false = мод создал тег с нуля → убираем)
-                local saved = mod.savedHandlers and mod.savedHandlers[name]
-                if saved ~= nil then
-                    core.ACTION_HANDLERS[name] = saved or nil
-                    mod.savedHandlers[name] = nil
-                else
-                    core.ACTION_HANDLERS[name] = nil
-                end
-            end
-        end
-        mod.ownActions = {}
-        mod.savedHandlers = {}
-        if #mod.ownHints > 0 then
-            for i = #LOB_MODS.promptHints, 1, -1 do
-                for _, h in ipairs(mod.ownHints) do
-                    if LOB_MODS.promptHints[i] == h then table.remove(LOB_MODS.promptHints, i) break end
-                end
-            end
-            mod.ownHints = {}
-            ClientSettings._sysPromptBuilt = nil
-        end
+        LOB_MODS.dropActions(mod)
+        for hint in pairs(mod.ownHints) do LOB_MODS.removeHint(mod, hint) end
         -- v24.5: убрать способности мода из промпта
         if mod.ownAbilities and #mod.ownAbilities > 0 then
             for i = #LOB_MODS.abilities, 1, -1 do
@@ -14131,9 +14296,11 @@ function LOB_MODS.unloadOne(name, silent)
             if mod.instances[i] and mod.instances[i].Parent then mod.instances[i]:Destroy() end
         end)
     end
-    LOB_MODS.mods[name] = nil
-    for i, n in ipairs(LOB_MODS.order) do
-        if n == name then table.remove(LOB_MODS.order, i) break end
+    if not keepRecord then
+        LOB_MODS.mods[name] = nil
+        for i, n in ipairs(LOB_MODS.order) do
+            if n == name then table.remove(LOB_MODS.order, i) break end
+        end
     end
     -- v25.1 (A6, отчёт Claude): экспорты выгруженного мода УДАЛЯЮТСЯ.
     -- БАГ ДО: LOB_MODS.exports[имя] жил вечно — api.require отдавал «зомби»-таблицу
@@ -14142,7 +14309,8 @@ function LOB_MODS.unloadOne(name, silent)
         LOB_MODS.exports[name] = nil
         LOB_MODS.log("[" .. tostring(name) .. "] экспорты сняты (api.require больше не отдаёт)")
     end
-    LOB_MODS.fire("modUnloaded", name)
+    mod.unloading = false
+    if not keepRecord then LOB_MODS.fire("modUnloaded", name) end
     if not silent then
         LOB_MODS.log("мод выгружен: " .. tostring(name))
         LOB_MODS.refreshGUI()
@@ -14220,7 +14388,7 @@ function LOB_MODS.loadAll()
     end
     LOB_MODS.ensureFolder()
     LOB_MODS.loadMetaCache()
-    for name in pairs(LOB_MODS.mods) do LOB_MODS.unloadOne(name, true) end
+    for i = #LOB_MODS.order, 1, -1 do LOB_MODS.unloadOne(LOB_MODS.order[i], true) end
     LOB_MODS.order = {}
     LOB_MODS.loadLibs()  -- v24.1: общие библиотеки грузятся ДО модов
     local files = LOB_MODS.listFiles()
@@ -14232,10 +14400,6 @@ function LOB_MODS.loadAll()
     local count = 0
     if files then
         table.sort(files)
-        -- v25.1 (A14, отчёт Claude): ДВУХПРОХОДНАЯ ЗАГРУЗКА вместо слепого алфавитного
-        -- порядка. Моды с lob.meta{requires={...}} из кэша меты прошлой загрузки идут
-        -- во ВТОРОЙ проход — к тому моменту их зависимости уже загружены. Мод с
-        -- недоступной зависимостью регистрируется со статусом «ожидает», не падая молча.
         local deferred = {}
         for _, path in ipairs(files) do
             local fname = path:match("([^/\\]+)$") or path
@@ -14247,28 +14411,35 @@ function LOB_MODS.loadAll()
                 if disabled[base] then
                     LOB_MODS.loadOne(path, true)  -- зарегистрировать как «отключён»
                 else
-                    local miss = LOB_MODS.depsMissing(LOB_MODS.metaCache[base])
-                    if miss then
-                        deferred[#deferred + 1] = { path = path, base = base, miss = miss }
-                    else
-                        LOB_MODS.loadOne(path)
+                    local mod = LOB_MODS.loadOne(path)
+                    if mod.status == "ожидает" then
+                        deferred[#deferred + 1] = mod
+                    elseif mod.status == "загружен" then
                         count = count + 1
                     end
                 end
             end
         end
-        -- второй проход: зависимости могли появиться после первого
-        for _, d in ipairs(deferred) do
-            local miss = LOB_MODS.depsMissing(LOB_MODS.metaCache[d.base])
-            if miss then
-                local m = LOB_MODS.loadOne(d.path, nil, true)
-                if m then m.status, m.err = "ожидает", "нет: " .. table.concat(miss, ", ") end
-                LOB_MODS.log(d.base .. ": статус «ожидает» — зависимости: " .. table.concat(miss, ", "))
-                LOB_MODS.fire("modError", d.base, "ожидает зависимости: " .. table.concat(miss, ", "))
-            else
-                LOB_MODS.loadOne(d.path)
-                count = count + 1
+        -- Повторяем проход, пока загруженные модули открывают следующие зависимости.
+        while #deferred > 0 do
+            local pending, progress = {}, false
+            for _, mod in ipairs(deferred) do
+                if not LOB_MODS.depsMissing(LOB_MODS.metaCache[mod.name]) then
+                    mod = LOB_MODS.loadOne(mod.path)
+                end
+                if mod.status == "ожидает" then
+                    pending[#pending + 1] = mod
+                elseif mod.status == "загружен" then
+                    count = count + 1
+                    progress = true
+                end
             end
+            deferred = pending
+            if not progress then break end
+        end
+        for _, mod in ipairs(deferred) do
+            LOB_MODS.log(mod.name .. ": " .. mod.err)
+            LOB_MODS.fire("modError", mod.name, mod.err)
         end
     end
     -- v24.1: pending-состояния («перезайдите») применены при этом старте — чистим
@@ -14317,10 +14488,9 @@ api.log("пример мода запущен!")
 -- ── 1. СВОЯ ВКЛАДКА с тогглами, кнопкой, слайдером, дропдауном, полем ввода ─
 api.ui.ensureTab("Мой мод", "rbxassetid://7733960981")
 api.ui.addLabel("Мой мод", "Вкладка целиком создана модом.")
-api.ui.addToggle("Мой мод", "Опции", "Пример тоггла", "Управляет самим ботом", false, function(on)
-    -- тоггл включает/выключает ЧТО УГОДНО в скрипте:
-    api.settings.AutoReply = on          -- например автоответы бота
-    api.core.saveSettings()              -- и сохраняем настройку
+api.ui.addToggle("Мой мод", "Опции", "Пример тоггла", "Сохраняется в настройках мода", api.data().enabled == true, function(on)
+    api.data().enabled = on
+    api.saveData()
 end)
 api.ui.addButton("Мой мод", "Опции", "Нажми меня", function()
     api.notify("Работает!", "Кнопка из мода нажата в " .. os.date("%H:%M:%S"))
