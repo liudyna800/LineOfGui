@@ -224,8 +224,8 @@
 -- v25.1: ЕДИНСТВЕННЫЙ ИСТОЧНИК ВЕРСИИ (отчёт Claude A17): раньше версия была
 -- строкой в трёх местах (константа лоадера, GUI-подзаголовок, print) — в v25.0
 -- два из них остались «v24.8», и моды видели api.version = "v24.8".
-LOB_VERSION = "v25.6"
-LOB_KIT     = 11
+LOB_VERSION = "v25.7"
+LOB_KIT     = 12
 print("LOB VERSION: " .. LOB_VERSION .. " LOADED (Kit " .. LOB_KIT .. ")")  -- v25.3 НЕЙРО-FIRST: никаких скриптовых команд — сообщение «иди сюда/стой» гарантированно доходит до ИИ (обход фокус-гейта), а действие решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop]; теги ИИ теперь реально управляют умной ходьбой: [DO:stop] останавливает её, [DO:goto] перезапускает цикл после остановки
 
 -- ═══ v24.1: ЕДИНАЯ ПАПКА «LineOfBots» В ПАПКЕ ИНЖЕКТОРА ════════════════════
@@ -8113,15 +8113,11 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
     end
 
     pcall(LOB_STATE.stopCurrentEmote)
-    local rp = RaycastParams.new()
-    rp.FilterType = Enum.RaycastFilterType.Exclude
-    rp.FilterDescendantsInstances = { char }
-    rp.RespectCanCollide = true
-    local floor = workspace:Raycast(root.Position, Vector3.new(0, -7, 0), rp)
-    local feetOffset = floor and math.clamp(root.Position.Y - floor.Position.Y, 1, 5) or 3
+    -- ComputeAsync получает root.Position, поэтому точки маршрута сравниваются
+    -- с HumanoidRootPart напрямую — без повторного прибавления высоты ступней.
     local function waypointReached(position)
         local delta = root.Position - position
-        return math.abs(delta.Y - feetOffset) <= 2.2
+        return math.abs(delta.Y) <= 2.2
             and Vector3.new(delta.X, 0, delta.Z).Magnitude <= 1.5
     end
 
@@ -8148,8 +8144,10 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
         else
             local retry
             local index = 1
-            if #waypoints > 1 and waypoints[1].Action ~= Enum.PathWaypointAction.Jump
-                and waypointReached(waypoints[1].Position) then index = 2 end
+            if #waypoints > 1 and waypoints[1].Action ~= Enum.PathWaypointAction.Jump then
+                local startDelta = root.Position - waypoints[1].Position
+                if Vector3.new(startDelta.X, 0, startDelta.Z).Magnitude <= 1.5 then index = 2 end
+            end
             for i = index, #waypoints do
                 local wp = waypoints[i]
                 local previous = waypoints[i - 1]
@@ -8165,7 +8163,7 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
                 if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
                 hum:MoveTo(wp.Position)
                 moved = true
-                local best = (root.Position - Vector3.new(wp.Position.X, wp.Position.Y + feetOffset, wp.Position.Z)).Magnitude
+                local best = (root.Position - wp.Position).Magnitude
                 local lastProgress = os.clock()
                 local refreshAt = lastProgress + 5
                 while true do
@@ -8179,7 +8177,7 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
                         break
                     end
                     if waypointReached(wp.Position) then break end
-                    local distance = (root.Position - Vector3.new(wp.Position.X, wp.Position.Y + feetOffset, wp.Position.Z)).Magnitude
+                    local distance = (root.Position - wp.Position).Magnitude
                     local now = os.clock()
                     if distance < best - 0.18 then
                         best, lastProgress = distance, now
