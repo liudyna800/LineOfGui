@@ -224,8 +224,8 @@
 -- v25.1: ЕДИНСТВЕННЫЙ ИСТОЧНИК ВЕРСИИ (отчёт Claude A17): раньше версия была
 -- строкой в трёх местах (константа лоадера, GUI-подзаголовок, print) — в v25.0
 -- два из них остались «v24.8», и моды видели api.version = "v24.8".
-LOB_VERSION = "v25.5"
-LOB_KIT     = 10
+LOB_VERSION = "v25.6"
+LOB_KIT     = 11
 print("LOB VERSION: " .. LOB_VERSION .. " LOADED (Kit " .. LOB_KIT .. ")")  -- v25.3 НЕЙРО-FIRST: никаких скриптовых команд — сообщение «иди сюда/стой» гарантированно доходит до ИИ (обход фокус-гейта), а действие решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop]; теги ИИ теперь реально управляют умной ходьбой: [DO:stop] останавливает её, [DO:goto] перезапускает цикл после остановки
 
 -- ═══ v24.1: ЕДИНАЯ ПАПКА «LineOfBots» В ПАПКЕ ИНЖЕКТОРА ════════════════════
@@ -7696,18 +7696,30 @@ end
 -- сам выведет к выходу/двери. Совсем ничего — короткий шаг в свободную сторону;
 -- прыжок только при свободном потолке. После отхода главный цикл ставит
 -- «отдышку» (settleUntil): стоим и следим, а не блуждаем туда-сюда.
+local function lobHumanoidRagdolled(hum)
+    if not hum then return false end
+    local state
+    pcall(function() state = hum:GetState() end)
+    return hum.PlatformStand or state == Enum.HumanoidStateType.Ragdoll
+        or state == Enum.HumanoidStateType.FallingDown
+        or state == Enum.HumanoidStateType.Physics
+        or state == Enum.HumanoidStateType.PlatformStanding
+end
+
 function lobSmartFlee(threat)
     local PathfindingService = game:GetService("PathfindingService")
     local gw = _smartWalk
     gw.fleeing = true  -- v25: threatAbort не должен прерывать само бегство
     local t0 = os.clock()
     local stepAngle = math.random() * 360  -- меняется при неудаче, чтобы обходить угол
+    local ragdolled = false
     while os.clock() - t0 < 12 and (gw.fleeUntil or 0) > os.clock() do
         local char = Players.LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         local root = char and char:FindFirstChild("HumanoidRootPart")
         local tr = threat and threat.Character and threat.Character:FindFirstChild("HumanoidRootPart")
         if not hum or not root or not tr then break end
+        if lobHumanoidRagdolled(hum) then ragdolled = true break end
         local away = root.Position - tr.Position
         away = Vector3.new(away.X, 0, away.Z)
         if away.Magnitude > _SW.FLEE_RADIUS + 6 then break end
@@ -7730,7 +7742,7 @@ function lobSmartFlee(threat)
             end, 4, _SW.FLEE_MAXSEC)
             if res == "nopath" or res == "stuck" or res == "fail" or res == "arrived" then
                 gw.fleeDest = nil  -- дошли или провалились — следующая итерация выберет заново
-            elseif res == "cancelled" then
+            elseif res == "cancelled" or res == "ragdolled" then
                 break  -- время паники кончилось
             end
         else
@@ -7833,6 +7845,7 @@ function lobSmartFlee(threat)
                 if score > bestScore then bestScore, bestDir = score, d end
             end
             stepAngle = stepAngle + 47
+            if lobHumanoidRagdolled(hum) then ragdolled = true break end
             if bestDir then
                 pcall(function() hum:MoveTo(root.Position + bestDir.Unit * 10) end)
             end
@@ -7841,6 +7854,12 @@ function lobSmartFlee(threat)
             end
             task.wait(0.2)
         end
+    end
+    if ragdolled then
+        local char = Players.LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and root then pcall(function() hum:MoveTo(root.Position) end) end
     end
     gw.fleeDest = nil
     gw.fleeing = false
@@ -8072,6 +8091,9 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
     local checkThreatAt = 0
     local function interrupted()
         if Players.LocalPlayer.Character ~= char or not root.Parent or hum.Health <= 0 then return "fail" end
+        if lobHumanoidRagdolled(hum) then
+            return "ragdolled"
+        end
         if (ownsMovement and not ownsMovement()) or (not ownsMovement and movementTaken())
             or (cancelFn and cancelFn()) then return "cancelled" end
         if os.clock() >= deadline then return "timeout" end
@@ -8562,7 +8584,9 @@ function lobSmartWalkStart()
                     task.wait(0.4)
                     return
                 end
-                if st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.Physics or hum.PlatformStand then
+                if st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.FallingDown
+                    or st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.PlatformStanding
+                    or hum.PlatformStand then
                     task.wait(0.4) return
                 end
 
