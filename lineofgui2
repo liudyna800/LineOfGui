@@ -224,8 +224,8 @@
 -- v25.1: ЕДИНСТВЕННЫЙ ИСТОЧНИК ВЕРСИИ (отчёт Claude A17): раньше версия была
 -- строкой в трёх местах (константа лоадера, GUI-подзаголовок, print) — в v25.0
 -- два из них остались «v24.8», и моды видели api.version = "v24.8".
-LOB_VERSION = "v25.8"
-LOB_KIT     = 13
+LOB_VERSION = "v25.9"
+LOB_KIT     = 14
 print("LOB VERSION: " .. LOB_VERSION .. " LOADED (Kit " .. LOB_KIT .. ")")  -- v25.3 НЕЙРО-FIRST: никаких скриптовых команд — сообщение «иди сюда/стой» гарантированно доходит до ИИ (обход фокус-гейта), а действие решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop]; теги ИИ теперь реально управляют умной ходьбой: [DO:stop] останавливает её, [DO:goto] перезапускает цикл после остановки
 
 -- ═══ v24.1: ЕДИНАЯ ПАПКА «LineOfBots» В ПАПКЕ ИНЖЕКТОРА ════════════════════
@@ -6755,6 +6755,7 @@ _SW = {
     MUMBLE_EMPTY_R = 35,   -- бормочет только если вокруг действительно пусто
     HOT_SPOT_R     = 24,   -- радиус «компании» при поиске горячей точки для блуждания
     SWITCH_CD      = 8,    -- анти-пинг-понг: не чаще этого переключаемся между говорящими (v24.7: было 4 — в толпе выглядело «спидраном»)
+    SPEAKER_FRESH  = 35,   -- окно активного говорящего; длиннее задержек построения пути
     SHORTCUT_CAP   = 12,   -- сколько точек пути вперёд проверяем на срез углов (CPU)
     STUCK_JUMPS    = 3,    -- столько прыжков без прогресса на точке — маршрут в мусор
     -- ── v24.7: ВЕЖЛИВОЕ ВНИМАНИЕ (чужие больше не игнорируются, но и не «спидран») ──
@@ -6929,6 +6930,8 @@ function lobIsLeaveCommand(msg)
     -- в нижнем регистре. Все команды-словари теперь сравниваются через lobLower
     -- (utf8-понижение А-Я/Ё/Ѐ-Џ/Ґ), байтовые длины сохраняются.
     local m = lobLower(msg)
+    -- «не уходи» / «я передумал» отменяют прошлый уход, это не новая команда уйти.
+    if lobIsCancelLeaveCommand and lobIsCancelLeaveCommand(m) then return false end
     -- v24.8 FIX: убрано «не надо» — оно ловило «не надо, останься!» / «мне не надо домой»
     -- как «уйди»: бот уходил и ставил 60с бан человеку, который просил ОСТАТЬСЯ.
     local words = { "уйди", "уходи", "отстань", "отвали", "иди отсюда", "не подходи", "отойди",
@@ -6973,6 +6976,21 @@ function lobWordFind(m, w)
         if (not isLetterByte(before)) and (not isLetterByte(after)) then return a end
         s = bb + 1
     end
+end
+
+-- Узнаём, что игрок передумал после недавней просьбы уйти. Эта проверка сама
+-- по себе не меняет цель: отмена действует только при свежей записи _lastLeaveAt.
+function lobIsCancelLeaveCommand(msg)
+    local m = lobLower(msg)
+    local phrases = {
+        "я передумал", "я передумала", "передумал", "передумала",
+        "не уходи", "останься", "оставайся", "вернись",
+        "i changed my mind", "don't go", "do not go", "come back", "stay with me",
+    }
+    for _, phrase in ipairs(phrases) do
+        if lobWordFind(m, phrase) then return true end
+    end
+    return false
 end
 
 -- v25.2 ФИКС (логика бота, запрос пользователя «бот игнорирует, когда идёт или
@@ -7874,7 +7892,7 @@ function lobSmartPick()
     if not root then return nil end
     local myPos = root.Position
     local now = os.clock()
-    local best, bestScore = nil, -1e12
+    local best, bestScore, bestChatTier = nil, -1e12, -1
     for _, p in ipairs(Players:GetPlayers()) do
         -- avoid игнорируем, если игрок только что заговорил — он явно хочет общения
         -- v23 FIX: НО не в первые секунды после «уйди» — само «уйди» тоже свежий чат,
@@ -7892,11 +7910,14 @@ function lobSmartPick()
                 if not dangerous then
                     local dist = (pr.Position - myPos).Magnitude
                     local spoke = _lastChatAt[p.UserId] or 0
+                    local hasSpoken = spoke > 0
+                    local chatAge = hasSpoken and (now - spoke) or math.huge
                     -- далёкого молчуна не догоняем, но свежую реплику — да
-                    if dist <= _SW.MAX_TARGET_DIST or (now - spoke) < _SW.FRESH_CHAT then
+                    if dist <= _SW.MAX_TARGET_DIST or (hasSpoken and chatAge < _SW.FRESH_CHAT) then
                         local score = -dist
-                        if (now - spoke) < 75 then score = score + 900 end
-                        if spoke > 0 then score = score + math.max(0, 120 - (now - spoke) * 2) end
+                        local chatTier = (hasSpoken and chatAge < 75) and 1 or 0
+                        if chatTier == 1 then score = score + 900 end
+                        if hasSpoken then score = score + math.max(0, 120 - chatAge * 2) end
                         local vel = pr.AssemblyLinearVelocity
                         local spd = Vector3.new(vel.X, 0, vel.Z).Magnitude
                         score = score - spd * 2
@@ -7937,7 +7958,11 @@ function lobSmartPick()
                             if (rr.revisitAt or 0) > 0 and now > rr.revisitAt then score = score + 250 end
                         end
                         score = score + math.random() * 6
-                        if score > bestScore then best, bestScore = p, score end
+                        -- Любой реально писавший игрок в свежем окне выше молчуна;
+                        -- нулевой timestamp никогда не считается недавним сообщением.
+                        if chatTier > bestChatTier or (chatTier == bestChatTier and score > bestScore) then
+                            best, bestScore, bestChatTier = p, score, chatTier
+                        end
                     end
                 end
             end
@@ -7954,16 +7979,20 @@ function lobSmartGreet(p, knownBefore)
     if not p or not p.Parent then return false end
     local now = os.clock()
     -- не здороваемся, если бот уже отвечал этому игроку только что (анти-дубль) — повторим позже
-    if (now - ((_smartWalk.botReplyAt or {})[p.UserId] or 0)) < 15 then return false end
+    local lastBotReply = (_smartWalk.botReplyAt or {})[p.UserId] or 0
+    if lastBotReply > 0 and (now - lastBotReply) < 15 then return false end
     -- v23.3 FIX: НЕ здороваемся, если общение с этим игроком УЖЕ идёт или только что было:
     -- бот отвечал ему <90с или игрок писал <60с — «привет» в такой момент выглядит как
     -- «привет, рад снова тебя видеть» человеку, с которым бот ещё не переставал общаться.
     -- Считаем приветствие выполненным (истинная вежливость — не перебивать заново).
-    if (now - ((_smartWalk.botReplyAt or {})[p.UserId] or 0)) < 90 then return true end
-    if (now - (_lastChatAt[p.UserId] or 0)) < 60 then return true end
+    if lastBotReply > 0 and (now - lastBotReply) < 90 then return true end
+    local lastPlayerChat = _lastChatAt[p.UserId] or 0
+    if lastPlayerChat > 0 and (now - lastPlayerChat) < 60 then return true end
     local g = _smartWalk.greetAt
-    if (now - (g[p.UserId] or 0)) < 120 then return true end  -- уже здоровались в этой сессии
-    if (now - (_smartWalk.lastGreetAt or 0)) < 8 then return false end
+    local lastGreet = g[p.UserId] or 0
+    if lastGreet > 0 and (now - lastGreet) < 120 then return true end  -- уже здоровались в этой сессии
+    local lastGlobalGreet = _smartWalk.lastGreetAt or 0
+    if lastGlobalGreet > 0 and (now - lastGlobalGreet) < 8 then return false end
     g[p.UserId] = now
     _smartWalk.lastGreetAt = now
     local qk = "sw:" .. tostring(p.UserId)
@@ -8220,8 +8249,18 @@ function lobSmartFocusUid()
     -- фокус держим только пока с собеседником РЕАЛЬНО идёт чат (писал он или мы);
     -- иначе не игнорируем остальных, пока стоим с молчуном
     local last = math.max(_lastChatAt[p.UserId] or 0, ((_smartWalk.botReplyAt or {})[p.UserId] or 0))
-    if (os.clock() - last) > 25 then return nil end
+    if last <= 0 or (os.clock() - last) > 25 then return nil end
     return p.UserId
+end
+
+function lobSmartPartnerActive(p)
+    if not (p and p.Parent) then return false end
+    local now = os.clock()
+    local chatAt = _lastChatAt[p.UserId] or 0
+    local replyAt = ((_smartWalk.botReplyAt or {})[p.UserId] or 0)
+    return (chatAt > 0 and (now - chatAt) < 30)
+        or (replyAt > 0 and (now - replyAt) < 30)
+        or (((_botBusyByUser or {})[p.UserId] or 0) > 0)
 end
 
 -- ── v24.7: ВЕЖЛИВОЕ ВНИМАНИЕ ────────────────────────────────────────────────
@@ -8283,6 +8322,37 @@ function lobSmartSetTarget(p, now)
     gw.windReengaged = false
     local rr = p and _rel[p.UserId]
     if rr then rr.revisitAt = 0 end
+end
+
+-- Отменить недавнюю просьбу уйти. После «передумал» возвращаем именно к этому
+-- игроку и снимаем только блокировку, созданную его недавней leave-командой.
+function lobSmartWalkCancelLeave(p, now)
+    if not p or not p.UserId or not p.Parent then return false end
+    now = now or os.clock()
+    local uid = p.UserId
+    local lastLeave = _lastLeaveAt[uid] or 0
+    if lastLeave <= 0 or (now - lastLeave) > _SW.AVOID_SEC then return false end
+
+    local okDanger, dangerous = pcall(function()
+        return lobIsDangerTarget(p) or lobSmartIsThreat(p, now)
+    end)
+    if not okDanger or dangerous then return false end
+
+    local gw = _smartWalk
+    gw.avoid[uid] = nil
+    if gw.reachFail then gw.reachFail[uid] = nil end
+    _lastLeaveAt[uid] = nil
+    if gw.farewellFrom then gw.farewellFrom[uid] = nil end
+    if gw.pendingMsgs then gw.pendingMsgs[uid] = nil end
+    gw.leaveAt = 0
+    gw.windUntil = 0
+    gw.windStartAt = 0
+    gw.windReason = nil
+    gw.windReengaged = false
+    gw.wanderDest = nil
+    lobSmartSetTarget(p, now)
+    print("[LOB] SW leave cancelled by " .. tostring(p.Name))
+    return true
 end
 
 -- Бродить по достижимой случайной точке (с проверкой земли под точкой).
@@ -8771,7 +8841,7 @@ function lobSmartWalkStart()
 
                 -- кто заговорил с ботом прямо сейчас
                 local spkUid, spkAt = gw.lastSpeakerUid, gw.lastSpeakerAt or 0
-                local speakerFresh = (spkUid ~= nil) and ((now - spkAt) < 15)
+                local speakerFresh = (spkUid ~= nil) and ((now - spkAt) < _SW.SPEAKER_FRESH)
 
                 local target = gw.target
                 if target then
@@ -8814,7 +8884,7 @@ function lobSmartWalkStart()
                                 pcall(function() hoverDangerous = lobIsDangerTarget(q) or lobSmartIsThreat(q, now) end)
                                 local banned = ((gw.avoid[uid] or 0) > now) or ((gw.reachFail[uid] or 0) > now)
                                 local lastTalk = _lastChatAt[uid] or 0
-                                local stranger = (now - lastTalk) > _SW.HOVER_TALK_GAP
+                                local stranger = lastTalk <= 0 or (now - lastTalk) > _SW.HOVER_TALK_GAP
                                 if hoverDangerous or banned or (not stranger) then
                                     gw.followSince[uid] = nil
                                 else
@@ -8861,10 +8931,15 @@ function lobSmartWalkStart()
                     -- («ушёл рано»). Ждём полные MIN_STAY у собеседника.
                     local socialLong = (gw.state ~= "social")
                         or ((now - (gw.socialSince or now)) >= _SW.MIN_STAY)
-                    if (now - curContact) > 20 and socialLong then
+                    local targetNeverChatted = (_lastChatAt[target.UserId] or 0) <= 0
+                    -- Молчун не удерживает цель за счёт MIN_STAY, когда рядом реально
+                    -- заговорили. Для живого партнёра остаются прежние защиты визита.
+                    if targetNeverChatted or ((now - curContact) > 20 and socialLong) then
                         local sp = Players:GetPlayerByUserId(spkUid)
                         local spOk = false
-                        if sp and sp.Parent and sp.Character then
+                        if sp and sp.Parent and sp.Character
+                            and ((gw.avoid[spkUid] or 0) < now)
+                            and lobSmartReachable(sp, now) then
                             local chSP = sp.Character
                             local hSP = chSP:FindFirstChildOfClass("Humanoid")
                             spOk = hSP and hSP.Health > 0
@@ -8952,9 +9027,11 @@ function lobSmartWalkStart()
                         if bestUid then
                             local rec = pm[bestUid]
                             local partner = gw.target
-                            local partnerQuiet = now - math.max(
+                            local partnerLastInteraction = math.max(
                                 _lastChatAt[partnerUid] or 0,
                                 (gw.botReplyAt or {})[partnerUid] or 0)
+                            local partnerQuiet = partnerLastInteraction > 0
+                                and (now - partnerLastInteraction) or math.huge
                             local pend = Players:GetPlayerByUserId(bestUid)
                             local pc = pend and pend.Character
                             local prr = pc and pc:FindFirstChild("HumanoidRootPart")
@@ -8996,10 +9073,11 @@ function lobSmartWalkStart()
                     local th = tchar and tchar:FindFirstChildOfClass("Humanoid")
                     if tr and th and th.Health > 0 then
                         local spokeAt = _lastChatAt[target.UserId] or 0
+                        local playerChatAge = spokeAt > 0 and (now - spokeAt) or math.huge
                         local dist = (tr.Position - root.Position).Magnitude
                         local botSpoke = ((_smartWalk.botReplyAt or {})[target.UserId] or 0)
                         -- v24.7: разговор живой — партнёр писал <25с назад или бот готовит ему ответ
-                        local partnerLive = ((now - spokeAt) < 25)
+                        local partnerLive = (spokeAt > 0 and playerChatAge < 25)
                             or (((_botBusyByUser or {})[target.UserId] or 0) > 0)
 
                         -- СВОРАЧИВАНИЕ: постояли/попрощались — уходим спокойно
@@ -9170,7 +9248,7 @@ function lobSmartWalkStart()
                             if gw.arrivedAt == 0 then
                                 gw.arrivedAt = now
                                 lobSmartForceFace(tr.Position)
-                                if (now - spokeAt) > 20 and (gw.greeted or 0) == 0 then lobSmartWave() end
+                                if playerChatAge > 20 and (gw.greeted or 0) == 0 then lobSmartWave() end
                             end
                             lobSmartForceFace(tr.Position)  -- всегда смотрим на собеседника
 
@@ -9181,7 +9259,7 @@ function lobSmartWalkStart()
                                 gw.nudgeStage = 0
                                 gw.saidGoodbyeNudge = false
                             end
-                            local spokeRecently = (now - spokeAt) < 12
+                            local spokeRecently = playerChatAge < 12
                             if spokeRecently then
                                 gw.stayUntil = math.max(gw.stayUntil or 0, now + _SW.CHAT_EXTEND)
                                 gw.lastInteract = now
@@ -9260,7 +9338,7 @@ function lobSmartWalkStart()
                             -- v23.4 FIX: пока ИИ ещё печатает ответ ЭТОМУ игроку (поиск/долгий ответ),
                             -- не прощаемся и не уходим по MAX_STAY: раньше ответ мог прийти уже
                             -- ПОСЛЕ «пока ‹ник›» — выглядело как «прощается и отвечает одновременно».
-                            elseif (now - (gw.socialSince or now)) > _SW.MAX_STAY and (now - spokeAt) > 30
+                            elseif (now - (gw.socialSince or now)) > _SW.MAX_STAY and playerChatAge > 30
                                 and (((_botBusyByUser or {})[target.UserId] or 0) == 0)
                                 -- v24.7 FIX («отходит в любой момент»): живой разговор больше не
                                 -- обрывается таймером молча. С партнёром, который ПИСАЛ в этом
@@ -9275,7 +9353,7 @@ function lobSmartWalkStart()
                             -- → без потолка бот зависал рядом навсегда. 7 минут молчания =
                             -- вежливое прощание.
                             elseif (now - (gw.socialSince or now)) > _SW.MAX_STAY_HARD
-                                and (now - spokeAt) > 45
+                                and playerChatAge > 45
                                 and (((_botBusyByUser or {})[target.UserId] or 0) == 0) then
                                 doLeave, withFarewell = true, true
                             elseif wasTalking then
@@ -9312,7 +9390,7 @@ function lobSmartWalkStart()
                                 gw.windUntil = now + _SW.WIND_DOWN
                                 gw.windReengaged = false  -- v24.8: один шанс «передумал» на winddown
                                 gw.windStartAt = now      -- v24.8: реплика ПОСЛЕ этого момента = «передумал»
-                                if withFarewell and not gw.saidGoodbyeNudge and (now - spokeAt) < 120 then
+                                if withFarewell and not gw.saidGoodbyeNudge and playerChatAge < 120 then
                                     lobSmartFarewell(target)
                                 end
                             end
@@ -9463,7 +9541,7 @@ function lobReplyCacheServe(settings, cleanMsg, player, userId)
             local sw = _smartWalk
             local partner = sw and sw.target
             local partnerActive = partner and partner.Parent and partner.Character
-                and ((os.clock() - (_lastChatAt[partner.UserId] or 0)) < 30 or sw.state == "social")
+                and lobSmartPartnerActive(partner)
             if partnerActive and player.UserId ~= partner.UserId then
                 pcall(function()
                     local pr = partner.Character:FindFirstChild("HumanoidRootPart")
@@ -10090,7 +10168,7 @@ local function handleQueuedChat(item)
             local sw = _smartWalk
             local partner = sw and sw.target
             local partnerActive = partner and partner.Parent and partner.Character
-                and ((os.clock() - (_lastChatAt[partner.UserId] or 0)) < 30 or sw.state == "social")
+                and lobSmartPartnerActive(partner)
             if partnerActive and item.player.UserId ~= partner.UserId then
                 -- писал кто-то другой: остаёмся лицом к собеседнику
                 pcall(function()
@@ -10792,6 +10870,15 @@ local function processChatMessage(player, rawMessage)
     -- Что делать — решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop], и умная
     -- ходьба обязана эти теги исполнить (см. ACTION_HANDLERS, v25.3).
     local moveCmd = lobMoveCommandKind and lobMoveCommandKind(rawMessage) or nil
+    local cancelLeaveCmd = lobIsCancelLeaveCommand and lobIsCancelLeaveCommand(rawMessage) or false
+    local lastLeaveAt = _lastLeaveAt[player.UserId] or 0
+    local recentLeaveCancel = cancelLeaveCmd and lastLeaveAt > 0
+        and (now - lastLeaveAt) >= 0 and (now - lastLeaveAt) <= _SW.AVOID_SEC
+    -- Запоминаем говорящего ДО фокус-гейта: иначе его сообщение откладывалось,
+    -- но SmartWalk продолжал считать цель-молчуна единственным собеседником.
+    if ClientSettings.SmartWalk then
+        lobSmartWalkNoteChat(player.UserId, player.DisplayName or player.Name)
+    end
     local focusUid = lobSmartFocusUid and lobSmartFocusUid() or nil
     if focusUid and player.UserId ~= focusUid
         -- v24.7: _flushUid — отложенное сообщение, которое умная ходьба САМА разрешила
@@ -10805,7 +10892,8 @@ local function processChatMessage(player, rawMessage)
         -- v25.3 FIX: команды движения (moveCmd) обходят фокус-гейт так же — НЕ для
         -- скриптового исполнения, а чтобы ИИ услышал команду немедленно и сам решил,
         -- что делать (тег [DO:goto]/[DO:follow]/[DO:stop]).
-        if not directCall and not (lobIsLeaveCommand and lobIsLeaveCommand(rawMessage)) and not moveCmd then
+        if not directCall and not (lobIsLeaveCommand and lobIsLeaveCommand(rawMessage))
+            and not moveCmd and not recentLeaveCancel then
             -- v24.7 FIX («игнорирует других»): раньше чужое сообщение ТЕРЯЛОСЬ молча
             -- (return). Теперь запоминаем его и отвечаем на паузе в разговоре (цикл
             -- умной ходьбы: POLITE_PAUSE/POLITE_WAIT). Немедленно не отвечаем: толпа
@@ -10824,9 +10912,9 @@ local function processChatMessage(player, rawMessage)
 
     -- v20 Beta 3: умная ходьба — кто общается; и «уйди» → отойти к другим
     if ClientSettings.SmartWalk then
-        lobSmartWalkNoteChat(player.UserId, player.DisplayName or player.Name)
         pcall(lobSmartOnChat, player, rawMessage)   -- v21: добрые слова → перемирие, угрозы → страх
-        if lobIsLeaveCommand(rawMessage) then lobSmartWalkLeave(player.UserId) end
+        local cancelledLeave = recentLeaveCancel and lobSmartWalkCancelLeave(player, now) or false
+        if not cancelledLeave and lobIsLeaveCommand(rawMessage) then lobSmartWalkLeave(player.UserId) end
         if lobIsFarewellCommand(rawMessage) then
             _smartWalk.farewellFrom = _smartWalk.farewellFrom or {}
             -- v23.3: прощание засчитываем только как КОРОТКОЕ прощальное сообщение
