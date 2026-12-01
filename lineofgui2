@@ -224,8 +224,8 @@
 -- v25.1: ЕДИНСТВЕННЫЙ ИСТОЧНИК ВЕРСИИ (отчёт Claude A17): раньше версия была
 -- строкой в трёх местах (константа лоадера, GUI-подзаголовок, print) — в v25.0
 -- два из них остались «v24.8», и моды видели api.version = "v24.8".
-LOB_VERSION = "v25.7"
-LOB_KIT     = 12
+LOB_VERSION = "v25.8"
+LOB_KIT     = 13
 print("LOB VERSION: " .. LOB_VERSION .. " LOADED (Kit " .. LOB_KIT .. ")")  -- v25.3 НЕЙРО-FIRST: никаких скриптовых команд — сообщение «иди сюда/стой» гарантированно доходит до ИИ (обход фокус-гейта), а действие решает МОДЕЛЬ тегом [DO:goto]/[DO:follow]/[DO:stop]; теги ИИ теперь реально управляют умной ходьбой: [DO:stop] останавливает её, [DO:goto] перезапускает цикл после остановки
 
 -- ═══ v24.1: ЕДИНАЯ ПАПКА «LineOfBots» В ПАПКЕ ИНЖЕКТОРА ════════════════════
@@ -6728,7 +6728,8 @@ _SW = {
     SWD_CLOSE_SPD  = 6,    -- студ/с сближения = «идёт на нас»
     SWD_MULTI_R    = 13,   -- радиус «кучи» угроз
     SWD_MULTI_N    = 2,    -- столько опасных рядом → усиление осторожности
-    SWD_STEP       = 6,    -- на сколько студов отступаем вбок от набегающего
+    SWD_STEP       = 14,   -- длинный боковой отход, чтобы не делать короткие «шажки»
+    FORCE_STEP     = 10,   -- восстановительный шаг при застревании
     SWD_ZONE_SEC   = 45,   -- сколько помним «опасное место»
     SWD_ZONE_R     = 16,   -- радиус опасной зоны, которую избегаем при блуждании
     -- ── v22: ЧАТ-СОБЕСЕДНИК ≠ УГРОЗА (лечит «бот убегает от того, кто пришёл поговорить») ──
@@ -6774,9 +6775,10 @@ _SW = {
     FLEE_REVERSE_PEN = 55, -- штраф точке рядом с прошлой точкой отхода («туда-сюда» запрещено)
     SETTLE_TIME    = 8,    -- после отхода «отдышка»: стоим, осматриваемся, не суетимся
     SETTLE_WATCH_R = 13,   -- во время отдышки враг ближе этого — снова отход
-    EVADE_MIN_INT  = 2.5,  -- мин пауза между боковыми шагами от настороженного (анти «лево-право»)
+    EVADE_MIN_INT  = 1.0,  -- пересматриваем длинный шаг до того, как бот успеет полностью остановиться
     EVADE_CLOSE    = 8,    -- боковый шаг: враг ближе этого ИЛИ реально идёт на нас
-    STAIR_WP       = 2.5,  -- плотные точки пути на лестнице (закруглённые ступени не срезаем)
+    APPROACH_WP    = 8,    -- меньше остановок между точками при обычном подходе
+    STAIR_WP       = 4,    -- плотнее на повторном маршруте, но без микрошагов по 2.5 studs
     STAIR_ARRIVE   = 1.8,  -- порог прибытия на точку пути на лестнице (было 3.5 — срезал ступени)
     STAIR_SLOW     = 0.8,  -- скорость ×0.8 на лестнице (меньше соскальзываний, живой вид)
     STAIR_RISE     = 0.35, -- подъём пола между соседними точками пути = «лестница»
@@ -8113,11 +8115,11 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
     end
 
     pcall(LOB_STATE.stopCurrentEmote)
-    -- ComputeAsync получает root.Position, поэтому точки маршрута сравниваются
-    -- с HumanoidRootPart напрямую — без повторного прибавления высоты ступней.
-    local function waypointReached(position)
+    -- PathWaypoint может лежать на поверхности пола ниже HumanoidRootPart.
+    -- Смещение высоты снимаем с первой точки пути, а не угадываем по типу рига.
+    local function waypointReached(position, heightOffset)
         local delta = root.Position - position
-        return math.abs(delta.Y) <= 2.2
+        return math.abs(delta.Y - heightOffset) <= 2.2
             and Vector3.new(delta.X, 0, delta.Z).Magnitude <= 1.5
     end
 
@@ -8130,7 +8132,7 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
         if reachedGoal(goal) then return finish("arrived") end
 
         local path = pathfinding:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
-            WaypointSpacing = failures > 0 and _SW.STAIR_WP or 4 })
+            WaypointSpacing = failures > 0 and _SW.STAIR_WP or _SW.APPROACH_WP })
         local ok = pcall(function() path:ComputeAsync(root.Position, goal) end)
         reason = interrupted()
         local waypoints
@@ -8144,6 +8146,7 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
         else
             local retry
             local index = 1
+            local waypointHeightOffset = root.Position.Y - waypoints[1].Position.Y
             if #waypoints > 1 and waypoints[1].Action ~= Enum.PathWaypointAction.Jump then
                 local startDelta = root.Position - waypoints[1].Position
                 if Vector3.new(startDelta.X, 0, startDelta.Z).Magnitude <= 1.5 then index = 2 end
@@ -8163,7 +8166,8 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
                 if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
                 hum:MoveTo(wp.Position)
                 moved = true
-                local best = (root.Position - wp.Position).Magnitude
+                local progressTarget = wp.Position + Vector3.new(0, waypointHeightOffset, 0)
+                local best = (root.Position - progressTarget).Magnitude
                 local lastProgress = os.clock()
                 local refreshAt = lastProgress + 5
                 while true do
@@ -8176,8 +8180,9 @@ function lobSmartApproach(getPos, cancelFn, stopDist, maxSec, ownsMovement)
                         retry = "moved"
                         break
                     end
-                    if waypointReached(wp.Position) then break end
-                    local distance = (root.Position - wp.Position).Magnitude
+                    if waypointReached(wp.Position, waypointHeightOffset) then break end
+                    progressTarget = wp.Position + Vector3.new(0, waypointHeightOffset, 0)
+                    local distance = (root.Position - progressTarget).Magnitude
                     local now = os.clock()
                     if distance < best - 0.18 then
                         best, lastProgress = distance, now
@@ -8306,14 +8311,15 @@ function lobSmartForceStep()
     for _, offset in ipairs({ 0, 35, -35, 70, -70, 105, -105, 180 }) do
         if not watchFresh or math.abs(offset) <= 70 then
             local a = ang + math.rad(offset)
-            local delta = Vector3.new(math.cos(a) * 4, 0, math.sin(a) * 4)
+            local delta = Vector3.new(math.cos(a) * _SW.FORCE_STEP, 0, math.sin(a) * _SW.FORCE_STEP)
             local mid = workspace:Raycast(origin + delta * 0.5, down, rpF)
             local last = workspace:Raycast(origin + delta, down, rpF)
             if mid and last and math.abs(floor.Position.Y - mid.Position.Y) <= 1.5
                 and math.abs(mid.Position.Y - last.Position.Y) <= 1.5
                 and not workspace:Raycast(origin, delta, rpF)
                 and not workspace:Raycast(origin - Vector3.new(0, 1.5, 0), delta, rpF) then
-                hum:MoveTo(last.Position)
+                local rootFloorOffset = root.Position.Y - floor.Position.Y
+                hum:MoveTo(Vector3.new(last.Position.X, last.Position.Y + rootFloorOffset, last.Position.Z))
                 return
             end
         end
